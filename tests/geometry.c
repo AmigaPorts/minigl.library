@@ -47,7 +47,7 @@ int main(void)
         vertices[i].color.a = 1.0f;
         vertices[i].color.r = i / 3.0f;
     }
-    if (!submitGeometry(&context, GL_TRIANGLE_STRIP, NULL, 4, FALSE, batch, 3, capture, &result)
+    if (!submitGeometry(&context, GL_TRIANGLE_STRIP, NULL, 4, FALSE, batch, 3, capture, &result, NULL)
         || result.count != 6) {
         return 20;
     }
@@ -65,7 +65,7 @@ int main(void)
     vertices[2].bx = 9.0f;
     const int reversed[] = { 3, 2, 1, 0 };
     result.count = 0;
-    if (!submitGeometry(&context, GL_QUADS, reversed, 4, TRUE, batch, 3, capture, &result)
+    if (!submitGeometry(&context, GL_QUADS, reversed, 4, TRUE, batch, 3, capture, &result, NULL)
         || result.count != 6 || result.vertices[1].x != 9.0f) {
         return 20;
     }
@@ -77,7 +77,7 @@ int main(void)
 
     const int invalid[] = { 3, 2, 0, -1 };
     result.count = 0;
-    if (submitGeometry(&context, GL_TRIANGLE_STRIP, invalid, 4, TRUE, batch, 3, capture, &result) || result.count) {
+    if (submitGeometry(&context, GL_TRIANGLE_STRIP, invalid, 4, TRUE, batch, 3, capture, &result, NULL) || result.count) {
         return 20;
     }
 

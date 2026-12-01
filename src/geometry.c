@@ -9,11 +9,73 @@ struct TriangleBatch {
     const int* indices;
     BOOL clip_space;
     struct G84ClipVertex* vertices;
+    struct G84TextureCoordinates* coords;
     UWORD count;
     UWORD capacity;
     SubmitTriangles submit;
     APTR data;
 };
+
+static UWORD clipEdge(long long edge, UWORD limit)
+{
+    if (edge <= 0) {
+        return 0;
+    }
+    return edge < limit ? (UWORD)edge : limit;
+}
+
+void setClearRegion(struct G84DrawTarget* target, GLcontext context)
+{
+    UWORD left = 0, right = target->width, bottom = 0, top = target->height;
+    if (context->Scissor_State) {
+        /* OpenGL permits origins outside the drawable, including negative ones.
+         * Clip both endpoints before converting to the card's unsigned fields. */
+        const GLint* box = context->ScissorBox;
+        left = clipEdge(box[0], target->width);
+        right = clipEdge((long long)box[0] + box[2], target->width);
+        bottom = clipEdge(box[1], target->height);
+        top = clipEdge((long long)box[1] + box[3], target->height);
+    }
+
+    target->scissor_x = left;
+    target->scissor_y = target->height - top;
+    target->scissor_width = right - left;
+    target->scissor_height = top - bottom;
+}
+
+static void clipInterval(UWORD* origin, UWORD* size, UWORD first, UWORD end)
+{
+    UWORD last = *origin + *size;
+    if (*origin < first) {
+        *origin = first;
+    }
+    if (last > end) {
+        last = end;
+    }
+    *size = last > *origin ? last - *origin : 0;
+}
+
+void setDrawRegion(struct G84DrawTarget* target, GLcontext context)
+{
+    setClearRegion(target, context);
+
+    const GLint* viewport = context->ViewportBox;
+    target->scale[0] = viewport[2] * 0.5f;
+    target->scale[1] = viewport[3] * -0.5f;
+    target->scale[2] = context->sz;
+    target->translate[0] = viewport[0] + target->scale[0];
+    target->translate[1] = (FLOAT)target->height - (FLOAT)viewport[1] + target->scale[1];
+    target->translate[2] = context->az;
+
+    /* NV50 permits guard-band triangles outside the viewport transform.
+     * Restrict rasterization to its bounds. Clears use the scissor alone. */
+    UWORD left = clipEdge(viewport[0], target->width);
+    UWORD right = clipEdge((long long)viewport[0] + viewport[2], target->width);
+    UWORD bottom = clipEdge(viewport[1], target->height);
+    UWORD top = clipEdge((long long)viewport[1] + viewport[3], target->height);
+    clipInterval(&target->scissor_x, &target->scissor_width, left, right);
+    clipInterval(&target->scissor_y, &target->scissor_height, target->height - top, target->height - bottom);
+}
 
 static ULONG channel(GLfloat value)
 {
@@ -59,13 +121,126 @@ static void transformVertex(const struct TriangleBatch* batch, struct G84ClipVer
     out->w = m[OF_41] * x + m[OF_42] * y + m[OF_43] * z + m[OF_44] * w;
 }
 
-static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int provoking)
+static BOOL flushBatch(struct TriangleBatch* batch, unsigned needed)
 {
-    if (batch->capacity - batch->count < 3) {
+    if (batch->capacity - batch->count < needed) {
         if (!batch->submit(batch->data, batch->vertices, batch->count)) {
             return FALSE;
         }
         batch->count = 0;
+    }
+    return TRUE;
+}
+
+static BOOL emitQuad(struct TriangleBatch* batch, const struct G84ClipVertex corners[4])
+{
+    static const UBYTE index[] = { 0, 1, 2, 0, 2, 3 };
+    for (unsigned i = 0; i < 6; i += 3) {
+        if (!flushBatch(batch, 3)) {
+            return FALSE;
+        }
+        for (unsigned j = i; j < i + 3; ++j) {
+            batch->vertices[batch->count++] = corners[index[j]];
+        }
+    }
+    return TRUE;
+}
+
+static BOOL appendPoint(struct TriangleBatch* batch, int index)
+{
+    const MGLVertex* vertex = getVertex(batch, index);
+    struct G84ClipVertex p;
+    transformVertex(batch, &p, vertex);
+    p.rgba = packColor(&vertex->color);
+    if (p.w <= 0 || p.x < -p.w || p.x > p.w || p.y < -p.w || p.y > p.w || p.z < -p.w || p.z > p.w) {
+        return TRUE;
+    }
+    GLfloat dx = batch->context->CurrentPointSize * p.w / batch->context->ViewportBox[2];
+    GLfloat dy = batch->context->CurrentPointSize * p.w / batch->context->ViewportBox[3];
+    struct G84ClipVertex corners[] = { p, p, p, p };
+    corners[0].x -= dx; corners[0].y -= dy;
+    corners[1].x += dx; corners[1].y -= dy;
+    corners[2].x += dx; corners[2].y += dy;
+    corners[3].x -= dx; corners[3].y += dy;
+    return emitQuad(batch, corners);
+}
+
+static BOOL clipHalfSpace(GLfloat a, GLfloat b, GLfloat* first, GLfloat* last)
+{
+    if (a < 0) {
+        if (b < 0) {
+            return FALSE;
+        }
+        GLfloat t = a / (a - b);
+        if (*first < t) {
+            *first = t;
+        }
+    } else if (b < 0) {
+        GLfloat t = a / (a - b);
+        if (*last > t) {
+            *last = t;
+        }
+    }
+    return *first <= *last;
+}
+
+static struct G84ClipVertex interpolate(const struct G84ClipVertex* a, const struct G84ClipVertex* b, GLfloat t)
+{
+    struct G84ClipVertex v = { a->x + (b->x - a->x) * t, a->y + (b->y - a->y) * t,
+        a->z + (b->z - a->z) * t, a->w + (b->w - a->w) * t, 0 };
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        int ca = a->rgba >> shift & 255, cb = b->rgba >> shift & 255;
+        v.rgba |= (ULONG)(ca + (cb - ca) * t + 0.5f) << shift;
+    }
+    return v;
+}
+
+static BOOL appendLine(struct TriangleBatch* batch, int first, int last)
+{
+    const MGLVertex* from = getVertex(batch, first);
+    const MGLVertex* to = getVertex(batch, last);
+    struct G84ClipVertex a, b;
+    transformVertex(batch, &a, from);
+    transformVertex(batch, &b, to);
+    a.rgba = packColor(batch->context->ShadeModel == GL_FLAT ? &to->color : &from->color);
+    b.rgba = packColor(&to->color);
+
+    GLfloat begin = 0, end = 1;
+    if (!clipHalfSpace(a.w + a.x, b.w + b.x, &begin, &end) || !clipHalfSpace(a.w - a.x, b.w - b.x, &begin, &end) ||
+        !clipHalfSpace(a.w + a.y, b.w + b.y, &begin, &end) || !clipHalfSpace(a.w - a.y, b.w - b.y, &begin, &end) ||
+        !clipHalfSpace(a.w + a.z, b.w + b.z, &begin, &end) || !clipHalfSpace(a.w - a.z, b.w - b.z, &begin, &end)) {
+        return TRUE;
+    }
+    struct G84ClipVertex p = interpolate(&a, &b, begin), q = interpolate(&a, &b, end);
+    if (p.w <= 0 || q.w <= 0) {
+        return TRUE;
+    }
+    GLint width = batch->context->ViewportBox[2], height = batch->context->ViewportBox[3];
+    GLfloat dx = (p.x / p.w - q.x / q.w) * width;
+    GLfloat dy = (p.y / p.w - q.y / q.w) * height;
+    if (dx == 0 && dy == 0) {
+        return TRUE;
+    }
+    /* Aliased OpenGL wide lines replicate fragments along the minor axis. */
+    GLfloat offset_x = 0, offset_y = 0;
+    if (__builtin_fabsf(dx) >= __builtin_fabsf(dy)) {
+        offset_y = batch->context->CurrentLineWidth / height;
+    } else {
+        offset_x = batch->context->CurrentLineWidth / width;
+    }
+    struct G84ClipVertex corners[] = { p, q, q, p };
+    for (unsigned i = 0; i < 4; ++i) {
+        GLfloat sign = i < 2 ? 1 : -1;
+        corners[i].x += sign * offset_x * corners[i].w;
+        corners[i].y += sign * offset_y * corners[i].w;
+    }
+    return emitQuad(batch, corners);
+}
+
+static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int provoking)
+{
+    if (!flushBatch(batch, 3)) {
+        return FALSE;
     }
 
     const int indices[] = { a, b, c };
@@ -74,17 +249,31 @@ static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int
 
     for (int i = 0; i < 3; ++i) {
         const MGLVertex* in = getVertex(batch, indices[i]);
+        if (batch->coords) {
+            batch->coords[batch->count] = (struct G84TextureCoordinates){ in->v.u0, in->v.v0, in->v.u1, in->v.v1 };
+        }
         struct G84ClipVertex* out = &batch->vertices[batch->count++];
 
         transformVertex(batch, out, in);
         out->rgba = flat ? color : packColor(&in->color);
     }
 
+    if (batch->context->CullFace_State) {
+        const struct G84ClipVertex* p = &batch->vertices[batch->count - 3];
+        GLfloat orientation = p[0].x * (p[1].y * p[2].w - p[2].y * p[1].w) +
+            p[1].x * (p[2].y * p[0].w - p[0].y * p[2].w) + p[2].x * (p[0].y * p[1].w - p[1].y * p[0].w);
+        BOOL front = batch->context->CurrentFrontFace == GL_CCW ? orientation > 0 : orientation < 0;
+        GLenum face = batch->context->CurrentCullFace;
+        if (face == GL_FRONT_AND_BACK || (front && face == GL_FRONT) || (!front && face == GL_BACK)) {
+            batch->count -= 3;
+        }
+    }
+
     return TRUE;
 }
 
 BOOL submitGeometry(GLcontext context, GLenum mode, const int* indices, int count, BOOL clip_space,
-    struct G84ClipVertex* batch, UWORD capacity, SubmitTriangles submit, APTR data)
+    struct G84ClipVertex* batch, UWORD capacity, SubmitTriangles submit, APTR data, struct G84TextureCoordinates* coords)
 {
     if (!context || !batch || capacity < 3 || !submit || count < 0) {
         return FALSE;
@@ -102,12 +291,35 @@ BOOL submitGeometry(GLcontext context, GLenum mode, const int* indices, int coun
         }
     }
 
-    struct TriangleBatch stream = { context, indices, clip_space, batch, 0, capacity, submit, data };
+    struct TriangleBatch stream = { context, indices, clip_space, batch, coords, 0, capacity, submit, data };
     if (!clip_space && !context->CombinedValid) {
         m_CombineMatrices(context);
     }
 
     switch (mode) {
+    case GL_POINTS:
+    case GL_LINES:
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        if (context->ViewportBox[2] && context->ViewportBox[3]) {
+            if (mode == GL_POINTS) {
+                for (int i = 0; i < count; ++i) {
+                    if (!appendPoint(&stream, i)) {
+                        return FALSE;
+                    }
+                }
+            } else {
+                for (int i = 1; i < count; i += mode == GL_LINES ? 2 : 1) {
+                    if (!appendLine(&stream, i - 1, i)) {
+                        return FALSE;
+                    }
+                }
+                if (mode == GL_LINE_LOOP && count > 1 && !appendLine(&stream, count - 1, 0)) {
+                    return FALSE;
+                }
+            }
+        }
+        break;
     case GL_TRIANGLES:
         for (int i = 2; i < count; i += 3) {
             if (!appendTriangle(&stream, i - 2, i - 1, i, i)) {

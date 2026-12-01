@@ -27,10 +27,10 @@ CPMDeclarePackage(MiniGLFrontend
     DOWNLOAD_ONLY YES
 )
 
-# G84 triangle submission interface used by the MiniGL frontend
+# NVIDIA triangle and tiled-surface interfaces used by the MiniGL frontend
 CPMDeclarePackage(NvidiaCardSDK
     NAME NvidiaCardSDK
     GITHUB_REPOSITORY AmigaPorts/nvidia.card
-    GIT_TAG 03b95b0407424f05a08f47cf3f4a6a4f9bf884d5
+    GIT_TAG 1422f1da84de4ad8d94ff270a8a7e2b785c19cc1
     DOWNLOAD_ONLY YES
 )

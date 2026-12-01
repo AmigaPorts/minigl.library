@@ -1,0 +1,341 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "drawable.h"
+
+#define __NOLIBBASE__
+#include <boardinfo.h>
+#include <exec/memory.h>
+#include <intuition/intuition.h>
+#include <proto/Picasso96.h>
+#include <proto/exec.h>
+#include <proto/graphics.h>
+#include <proto/layers.h>
+#include <utility/hooks.h>
+
+struct WindowDrawable {
+    struct ExecBase* sys;
+    struct Library* card;
+    struct Library* p96;
+    struct Library* layers;
+    struct GfxBase* graphics;
+    struct Window* window;
+    struct BitMap* bitmap;
+    LONG bitmap_lock;
+    unsigned lock_count;
+    struct BoardInfo* board;
+    struct RenderInfo back;
+    struct G84DrawTarget target;
+    APTR allocation;
+};
+
+/* layers.library DoHookClipRects message, in destination-bitmap coordinates. */
+struct ClipMessage {
+    struct Layer* layer;
+    struct Rectangle bounds;
+    LONG offset_x;
+    LONG offset_y;
+};
+
+struct Presentation {
+    struct WindowDrawable* drawable;
+    struct Rectangle bounds;
+    BOOL completed;
+};
+
+struct G84DrawTarget* windowDrawTarget(struct WindowDrawable* drawable)
+{
+    return &drawable->target;
+}
+
+APTR allocDrawableMemory(struct WindowDrawable* drawable, ULONG size)
+{
+    return drawable->board->AllocCardMem(drawable->board, size, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+}
+
+void freeDrawableMemory(struct WindowDrawable* drawable, APTR memory)
+{
+    drawable->board->FreeCardMem(drawable->board, memory);
+}
+
+struct RenderInfo* lockDrawSurface(struct WindowDrawable* drawable)
+{
+    if (drawable->bitmap && !drawable->lock_count) {
+        struct Library* P96Base = drawable->p96;
+        drawable->bitmap_lock = p96LockBitMap(drawable->bitmap, (UBYTE*)&drawable->back, sizeof(drawable->back));
+        if (!drawable->bitmap_lock) {
+            return NULL;
+        }
+        if (nvidiaDrawingBoard(drawable->card, &drawable->back) != drawable->board) {
+            p96UnlockBitMap(drawable->bitmap, drawable->bitmap_lock);
+            drawable->bitmap_lock = 0;
+            return NULL;
+        }
+    }
+    ++drawable->lock_count;
+    return &drawable->back;
+}
+
+void unlockDrawSurface(struct WindowDrawable* drawable)
+{
+    if (drawable->lock_count && !--drawable->lock_count && drawable->bitmap_lock) {
+        struct Library* P96Base = drawable->p96;
+        p96UnlockBitMap(drawable->bitmap, drawable->bitmap_lock);
+        drawable->bitmap_lock = 0;
+        drawable->back.Memory = NULL;
+    }
+}
+
+const char* drawableName(const struct WindowDrawable* drawable)
+{
+    return drawable && drawable->board && drawable->board->BoardName ?
+        (const char*)drawable->board->BoardName : "NVIDIA";
+}
+
+BOOL hasDrawablePipeline(struct WindowDrawable* drawable)
+{
+    return nvidiaHasRenderInterface(drawable->card);
+}
+
+BOOL runDrawableCommand(struct WindowDrawable* drawable, const struct G84RenderCommand* cmd)
+{
+    if (!lockDrawSurface(drawable)) {
+        return FALSE;
+    }
+    BOOL complete = nvidiaRender(drawable->card, cmd);
+    unlockDrawSurface(drawable);
+    return complete;
+}
+
+BOOL drawWindowTriangles(APTR data, const struct G84ClipVertex* vertices, UWORD count)
+{
+    struct WindowDrawable* drawable = data;
+    if (!lockDrawSurface(drawable)) {
+        return FALSE;
+    }
+    BOOL success = nvidiaDrawTriangles(drawable->card, &drawable->target, vertices, count);
+    unlockDrawSurface(drawable);
+    return success;
+}
+
+BOOL resizeWindowDrawable(struct WindowDrawable* drawable, UWORD width, UWORD height)
+{
+    unsigned bytes = drawable->back.RGBFormat == RGBFB_R5G6B5PC ? 2 : 4;
+    ULONG pitch = ((ULONG)width * bytes + 63) & ~63UL;
+    if (!width || !height || pitch > 0x7fff || height > 0x7fff) {
+        return FALSE;
+    }
+    if (width == drawable->target.width && height == drawable->target.height) {
+        return TRUE;
+    }
+    if (drawable->bitmap || drawable->lock_count) {
+        return FALSE;
+    }
+
+    struct BoardInfo* board = drawable->board;
+    APTR memory = board->AllocCardMem(board, pitch * height + 255, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    if (!memory) {
+        return FALSE;
+    }
+
+    APTR previous = drawable->allocation;
+    drawable->allocation = memory;
+    drawable->back.Memory = (APTR)(((ULONG)memory + 255) & ~255UL);
+    drawable->back.BytesPerRow = pitch;
+    drawable->target.surface = &drawable->back;
+    drawable->target.width = width;
+    drawable->target.height = height;
+    drawable->target.scissor_x = 0;
+    drawable->target.scissor_y = 0;
+    drawable->target.scissor_width = width;
+    drawable->target.scissor_height = height;
+    drawable->target.scale[0] = width * 0.5f;
+    drawable->target.scale[1] = height * -0.5f;
+    drawable->target.scale[2] = 0.5f;
+    drawable->target.translate[0] = width * 0.5f;
+    drawable->target.translate[1] = height * 0.5f;
+    drawable->target.translate[2] = 0.5f;
+
+    if (previous) {
+        board->FreeCardMem(board, previous);
+    }
+    return TRUE;
+}
+
+void closeWindowDrawable(struct WindowDrawable* drawable)
+{
+    if (!drawable) {
+        return;
+    }
+
+    struct ExecBase* SysBase = drawable->sys;
+    if (drawable->bitmap_lock) {
+        drawable->lock_count = 1;
+        unlockDrawSurface(drawable);
+    }
+    if (drawable->allocation) {
+        drawable->board->FreeCardMem(drawable->board, drawable->allocation);
+    }
+    if (drawable->graphics) {
+        CloseLibrary((struct Library*)drawable->graphics);
+    }
+    if (drawable->layers) {
+        CloseLibrary(drawable->layers);
+    }
+    if (drawable->p96) {
+        CloseLibrary(drawable->p96);
+    }
+    if (drawable->card) {
+        CloseLibrary(drawable->card);
+    }
+    FreeMem(drawable, sizeof(*drawable));
+}
+
+static struct WindowDrawable* openDrawable(struct ExecBase* SysBase, struct Window* window, struct BitMap* bitmap)
+{
+    if (!bitmap) {
+        return NULL;
+    }
+
+    struct WindowDrawable* drawable = AllocMem(sizeof(*drawable), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!drawable) {
+        return NULL;
+    }
+    drawable->sys = SysBase;
+    drawable->window = window;
+    drawable->card = OpenLibrary("nvidia.card", 1);
+    drawable->p96 = OpenLibrary("Picasso96API.library", 2);
+    drawable->layers = OpenLibrary("layers.library", 39);
+    drawable->graphics = (struct GfxBase*)OpenLibrary("graphics.library", 39);
+    if (nvidiaHasDrawingInterface(drawable->card) && drawable->p96 && drawable->layers && drawable->graphics) {
+        struct Library* P96Base = drawable->p96;
+        struct RenderInfo front = {0};
+        LONG lock = p96LockBitMap(bitmap, (UBYTE*)&front, sizeof(front));
+        if (lock) {
+            drawable->board = nvidiaDrawingBoard(drawable->card, &front);
+            drawable->back.RGBFormat = front.RGBFormat;
+            p96UnlockBitMap(bitmap, lock);
+        }
+        if (drawable->board && (front.RGBFormat == RGBFB_R5G6B5PC || front.RGBFormat == RGBFB_B8G8R8A8)) {
+            if (window) {
+                LONG width = window->Width - window->BorderLeft - window->BorderRight;
+                LONG height = window->Height - window->BorderTop - window->BorderBottom;
+                if (width > 0 && height > 0 && resizeWindowDrawable(drawable, width, height)) {
+                    return drawable;
+                }
+            } else {
+                ULONG width = p96GetBitMapAttr(bitmap, P96BMA_WIDTH);
+                ULONG height = p96GetBitMapAttr(bitmap, P96BMA_HEIGHT);
+                if (width && height && width <= 32767 && height <= 32767) {
+                    drawable->bitmap = bitmap;
+                    drawable->target.width = width;
+                    drawable->target.height = height;
+                    drawable->target.surface = &drawable->back;
+                    return drawable;
+                }
+            }
+        }
+    }
+
+    closeWindowDrawable(drawable);
+    return NULL;
+}
+
+struct WindowDrawable* openWindowDrawable(struct ExecBase* sys, struct Window* window)
+{
+    return window && window->WScreen && window->RPort ? openDrawable(sys, window, window->WScreen->RastPort.BitMap) : NULL;
+}
+
+struct WindowDrawable* openBitMapDrawable(struct ExecBase* sys, struct BitMap* bitmap)
+{
+    return openDrawable(sys, NULL, bitmap);
+}
+
+void clearWindowDrawable(struct WindowDrawable* drawable, UBYTE red, UBYTE green, UBYTE blue, UBYTE alpha)
+{
+    struct G84DrawTarget* target = &drawable->target;
+    UWORD x = target->scissor_x;
+    UWORD y = target->scissor_y;
+    if (x >= target->width || y >= target->height || !target->scissor_width || !target->scissor_height) {
+        return;
+    }
+
+    WORD width = target->scissor_width > target->width - x ? target->width - x : target->scissor_width;
+    WORD height = target->scissor_height > target->height - y ? target->height - y : target->scissor_height;
+    ULONG pen;
+    if (drawable->back.RGBFormat == RGBFB_R5G6B5PC) {
+        UWORD packed = ((red * 31U + 127) / 255) << 11 | ((green * 63U + 127) / 255) << 5 | (blue * 31U + 127) / 255;
+        pen = __builtin_bswap16(packed);
+    } else {
+        pen = ((ULONG)blue << 24) | ((ULONG)green << 16) | ((ULONG)red << 8) | alpha;
+    }
+
+    if (lockDrawSurface(drawable)) {
+        drawable->board->FillRect(drawable->board, &drawable->back, x, y, width, height, pen, 255, drawable->back.RGBFormat);
+        unlockDrawSurface(drawable);
+    }
+}
+
+static ULONG presentClip(struct Hook* hook asm("a0"), const struct ClipMessage* message asm("a1"),
+    struct RastPort* port asm("a2"))
+{
+    struct Presentation* presentation = hook->h_Data;
+    struct WindowDrawable* drawable = presentation->drawable;
+    struct Library* P96Base = drawable->p96;
+    LONG sx = message->layer ? message->offset_x - presentation->bounds.MinX : 0;
+    LONG sy = message->layer ? message->offset_y - presentation->bounds.MinY : 0;
+    LONG w = message->bounds.MaxX - message->bounds.MinX + 1;
+    LONG h = message->bounds.MaxY - message->bounds.MinY + 1;
+    if (sx < 0 || sy < 0 || w <= 0 || h <= 0 || sx + w > drawable->target.width || sy + h > drawable->target.height) {
+        presentation->completed = FALSE;
+        return 0;
+    }
+
+    struct RenderInfo dest = {0};
+    LONG lock = p96LockBitMap(port->BitMap, (UBYTE*)&dest, sizeof(dest));
+    if (lock) {
+        BOOL same_board = nvidiaDrawingBoard(drawable->card, &dest) == drawable->board;
+        if (same_board && dest.RGBFormat == drawable->back.RGBFormat) {
+            drawable->board->BlitRectNoMaskComplete(drawable->board, &drawable->back, &dest, sx, sy,
+                message->bounds.MinX, message->bounds.MinY, w, h, 12, dest.RGBFormat);
+            p96UnlockBitMap(port->BitMap, lock);
+            return 0;
+        }
+        p96UnlockBitMap(port->BitMap, lock);
+    }
+
+    /* Smart-refresh layers may keep obscured pixels in host RAM. The layer
+     * hook has already clipped this piece, so target its bitmap directly. */
+    struct GfxBase* GfxBase = drawable->graphics;
+    struct RastPort backing;
+    InitRastPort(&backing);
+    backing.BitMap = port->BitMap;
+    p96WritePixelArray(&drawable->back, sx, sy, &backing, message->bounds.MinX, message->bounds.MinY, w, h);
+    return 0;
+}
+
+BOOL presentWindowDrawable(struct WindowDrawable* drawable)
+{
+    if (drawable->bitmap) {
+        return TRUE;
+    }
+    struct Window* window = drawable->window;
+    BOOL inner_port = (window->Flags & WFLG_GIMMEZEROZERO) != 0;
+    LONG x = inner_port ? 0 : window->BorderLeft;
+    LONG y = inner_port ? 0 : window->BorderTop;
+    LONG w = window->Width - window->BorderLeft - window->BorderRight;
+    LONG h = window->Height - window->BorderTop - window->BorderBottom;
+    if (w <= 0 || h <= 0) {
+        return TRUE;
+    }
+    if (w > drawable->target.width) {
+        w = drawable->target.width;
+    }
+    if (h > drawable->target.height) {
+        h = drawable->target.height;
+    }
+
+    struct Library* LayersBase = drawable->layers;
+    struct Presentation presentation = { drawable, { x, y, x + w - 1, y + h - 1 }, TRUE };
+    struct Hook hook = { .h_Entry = (APTR)presentClip, .h_Data = &presentation };
+    DoHookClipRects(&hook, window->RPort, &presentation.bounds);
+    return presentation.completed;
+}

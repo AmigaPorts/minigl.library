@@ -22,8 +22,10 @@ target_include_directories(minigl_dispatch PUBLIC "${minigl_sdk}/include")
 target_compile_options(minigl_dispatch PRIVATE -m68040 -fomit-frame-pointer)
 
 add_library(minigl_geometry STATIC
+    src/drawable.c
     src/geometry.c
     "${MiniGLFrontend_SOURCE_DIR}/gl/src/matrix.c"
+    "${MiniGLFrontend_SOURCE_DIR}/gl/src/viewport.c"
 )
 target_include_directories(minigl_geometry PUBLIC include/internal "${MiniGLFrontend_SOURCE_DIR}/gl/include" "${NvidiaCardSDK_SOURCE_DIR}/include")
 target_compile_options(minigl_geometry PRIVATE -m68040 -O2 -fno-strict-aliasing -fomit-frame-pointer -Wall -Wextra)
@@ -43,6 +45,11 @@ target_link_libraries(minigl_abi_check PRIVATE minigl_dispatch)
 target_compile_options(minigl_abi_check PRIVATE -m68040)
 target_link_options(minigl_abi_check PRIVATE -m68040)
 
+add_executable(minigl_texture_check tests/texture.c)
+target_link_libraries(minigl_texture_check PRIVATE minigl_dispatch)
+target_compile_options(minigl_texture_check PRIVATE -m68040 -Wall -Wextra)
+target_link_options(minigl_texture_check PRIVATE -m68040)
+
 # The public context and vertex headers use relative includes into backend/.
 install(TARGETS minigl_dispatch ARCHIVE DESTINATION SDK/libraryroot/lib)
 install(DIRECTORY "${minigl_sdk}/include/" DESTINATION SDK/libraryroot/include)
@@ -56,3 +63,34 @@ install(FILES
     DESTINATION SDK/backend/include
 )
 install(FILES README.md LICENSE LICENSE.MPL DESTINATION MiniGL)
+
+set(minigl_frontend "${MiniGLFrontend_SOURCE_DIR}/gl")
+set(frontend_sources aclip dlist fog glu glut glutshapes hclip light matrix others vertexarray vertexbuffer_min vertexelements viewport)
+list(TRANSFORM frontend_sources PREPEND "${minigl_frontend}/src/")
+list(TRANSFORM frontend_sources APPEND ".c")
+
+add_executable(minigl.library
+    src/library.c
+    src/context.c
+    src/dispatch.c
+    src/display.c
+    src/draw.c
+    src/drawable.c
+    src/geometry.c
+    src/runtime.c
+    src/state.c
+    src/texture.c
+    "${minigl_sdk}/library/math_shim.c"
+    ${frontend_sources}
+)
+set_source_files_properties(src/library.c src/dispatch.c PROPERTIES INCLUDE_DIRECTORIES "${minigl_sdk}/include")
+target_include_directories(minigl.library PRIVATE include/internal "${minigl_frontend}/include" "${NvidiaCardSDK_SOURCE_DIR}/include")
+target_compile_definitions(minigl.library PRIVATE
+    MGLV3D_NO_LOGGING
+    MGLV3D_NO_FRAME_CENSUS
+    "VERSION_STRING=\"$VER: minigl.library ${PROJECT_VERSION}\""
+)
+target_compile_options(minigl.library PRIVATE -m68040 -m68881 -O2 -fno-builtin -fno-strict-aliasing -fomit-frame-pointer)
+target_link_options(minigl.library PRIVATE -m68040 -m68881 -nostartfiles)
+target_link_libraries(minigl.library PRIVATE m)
+install(PROGRAMS "$<TARGET_FILE:minigl.library>" DESTINATION Libs)
