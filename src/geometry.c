@@ -237,6 +237,21 @@ static BOOL appendLine(struct TriangleBatch* batch, int first, int last)
     return emitQuad(batch, corners);
 }
 
+/* Keep the cull test inside both triangle loops on 68k. */
+static inline __attribute__((always_inline)) void cullTriangle(struct TriangleBatch* batch)
+{
+    if (batch->context->CullFace_State) {
+        const struct G84ClipVertex* p = &batch->vertices[batch->count - 3];
+        GLfloat orientation = p[0].x * (p[1].y * p[2].w - p[2].y * p[1].w) +
+            p[1].x * (p[2].y * p[0].w - p[0].y * p[2].w) + p[2].x * (p[0].y * p[1].w - p[1].y * p[0].w);
+        BOOL front = batch->context->CurrentFrontFace == GL_CCW ? orientation > 0 : orientation < 0;
+        GLenum face = batch->context->CurrentCullFace;
+        if (face == GL_FRONT_AND_BACK || (front && face == GL_FRONT) || (!front && face == GL_BACK)) {
+            batch->count -= 3;
+        }
+    }
+}
+
 static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int provoking)
 {
     if (!flushBatch(batch, 3)) {
@@ -258,15 +273,65 @@ static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int
         out->rgba = flat ? color : packColor(&in->color);
     }
 
-    if (batch->context->CullFace_State) {
-        const struct G84ClipVertex* p = &batch->vertices[batch->count - 3];
-        GLfloat orientation = p[0].x * (p[1].y * p[2].w - p[2].y * p[1].w) +
-            p[1].x * (p[2].y * p[0].w - p[0].y * p[2].w) + p[2].x * (p[0].y * p[1].w - p[1].y * p[0].w);
-        BOOL front = batch->context->CurrentFrontFace == GL_CCW ? orientation > 0 : orientation < 0;
-        GLenum face = batch->context->CurrentCullFace;
-        if (face == GL_FRONT_AND_BACK || (front && face == GL_FRONT) || (!front && face == GL_BACK)) {
-            batch->count -= 3;
+    cullTriangle(batch);
+    return TRUE;
+}
+
+struct StripVertex {
+    struct G84ClipVertex clip;
+    const MGLVertex* source;
+};
+
+static void prepareStripVertex(struct TriangleBatch* batch, struct StripVertex* vertex, int index, BOOL color)
+{
+    vertex->source = getVertex(batch, index);
+    transformVertex(batch, &vertex->clip, vertex->source);
+    vertex->clip.rgba = color ? packColor(&vertex->source->color) : 0;
+}
+
+static BOOL appendStrip(struct TriangleBatch* batch, int count)
+{
+    if (count < 3) {
+        return TRUE;
+    }
+
+    /* A submit callback can reuse the output buffers. Keep the two shared
+     * vertices here until their last triangle has been emitted. */
+    struct StripVertex corners[3];
+    struct StripVertex* edge[2] = { &corners[0], &corners[1] };
+    struct StripVertex* next = &corners[2];
+    BOOL flat = batch->context->ShadeModel == GL_FLAT;
+
+    prepareStripVertex(batch, edge[0], 0, !flat);
+    prepareStripVertex(batch, edge[1], 1, !flat);
+
+    for (int i = 2; i < count; ++i) {
+        if (!flushBatch(batch, 3)) {
+            return FALSE;
         }
+        prepareStripVertex(batch, next, i, TRUE);
+        struct G84ClipVertex* out = &batch->vertices[batch->count];
+        out[0] = edge[0]->clip;
+        out[1] = edge[1]->clip;
+        out[2] = next->clip;
+        if (flat) {
+            out[0].rgba = out[1].rgba = out[2].rgba;
+        }
+
+        if (batch->coords) {
+            const MGLVertex* inputs[] = { edge[0]->source, edge[1]->source, next->source };
+            for (unsigned j = 0; j < 3; ++j) {
+                const MGLVertex* v = inputs[j];
+                batch->coords[batch->count + j] = (struct G84TextureCoordinates){ v->v.u0, v->v.v0, v->v.u1, v->v.v1 };
+            }
+        }
+
+        batch->count += 3;
+        cullTriangle(batch);
+        /* Replace the oldest corner, preserving the alternating strip winding. */
+        struct StripVertex* previous = edge[i & 1];
+        edge[i & 1] = next;
+        next = previous;
     }
 
     return TRUE;
@@ -328,11 +393,12 @@ BOOL submitGeometry(GLcontext context, GLenum mode, const int* indices, int coun
         }
         break;
     case GL_TRIANGLE_STRIP:
-        for (int i = 2; i < count; ++i) {
-            int odd = i & 1;
-            if (!appendTriangle(&stream, i - 2 + odd, i - 1 - odd, i, i)) {
+        if (count == 3) {
+            if (!appendTriangle(&stream, 0, 1, 2, 2)) {
                 return FALSE;
             }
+        } else if (!appendStrip(&stream, count)) {
+            return FALSE;
         }
         break;
     case GL_TRIANGLE_FAN:
