@@ -75,7 +75,7 @@ static ULONG reserved(void)
     return 0;
 }
 
-static const MGLDispatchTable* MiniGLGetDispatchTableLVO(void)
+static const MGLDispatchTable* getDispatch(void)
 {
     return &MiniGLDispatchTable;
 }
@@ -101,11 +101,7 @@ static struct MiniGLBase* initLibrary(struct MiniGLBase* base asm("d0"), BPTR se
     return base;
 }
 
-static CONST_APTR const vectors[] = {
-    openLibrary, closeLibrary, expungeLibrary, reserved,
-#include "minigl_vectors.h"
-    (APTR)-1
-};
+static const APTR vectors[] = { openLibrary, closeLibrary, expungeLibrary, reserved, getDispatch, (APTR)-1 };
 static const ULONG initTable[] = { sizeof(struct MiniGLBase), (ULONG)vectors, 0, (ULONG)initLibrary };
 const struct Resident resident __attribute__((used, aligned(2))) = {
     RTC_MATCHWORD, (struct Resident*)&resident, (APTR)(&resident + 1), RTF_AUTOINIT, 29, NT_LIBRARY,
