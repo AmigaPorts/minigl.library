@@ -1,0 +1,11 @@
+* 68k library vectors. GL functions are called through the returned dispatch table.
+==id $Id: minigl_lib.sfd $
+==base _MiniGLBase
+==basetype struct Library *
+==libname minigl.library
+==include <exec/types.h>
+==include <libraries/minigl_dispatch.h>
+==bias 30
+==public
+const MGLDispatchTable *MiniGLGetDispatchTableLVO(void) ()
+==end
