@@ -91,7 +91,7 @@ static struct NvidiaContext* openMode(ULONG mode, int width, int height)
         return NULL;
     }
     struct Window* window = OpenWindowTags(NULL, WA_CustomScreen, screen, WA_InnerWidth, width,
-        WA_InnerHeight, height, WA_Title, (ULONG)"MiniGL", WA_DragBar, windowed, WA_DepthGadget, windowed,
+        WA_InnerHeight, height, WA_Title, windowed ? (ULONG)"MiniGL" : 0, WA_DragBar, windowed, WA_DepthGadget, windowed,
         WA_CloseGadget, windowed, WA_Borderless, !windowed, WA_Backdrop, !windowed, WA_Activate, TRUE,
         WA_RMBTrap, TRUE, WA_ReportMouse, TRUE, TAG_END);
     struct NvidiaContext* nv = MGLCreateContextFromWindow(window);
@@ -124,7 +124,7 @@ static BOOL supportedMode(ULONG id)
     /* P96 mode IDs are assigned at monitor startup. Read the owning board
      * name from P96; window creation independently verifies its VRAM owner. */
     const char* name = (const char*)p96GetModeIDAttr(id, P96IDA_BOARDNAME);
-    return name && strcmp(name, "8600 GT") == 0;
+    return name && (strcmp(name, "8600 GT") == 0 || strcmp(name, "GTX 960") == 0);
 }
 
 GLint mglGetSupportedScreenModes(MGLScreenModeCallback callback)
@@ -132,7 +132,9 @@ GLint mglGetSupportedScreenModes(MGLScreenModeCallback callback)
     if (!callback) {
         return MGL_SM_BESTMODE;
     }
-    struct List* list = p96AllocModeListTags(P96MA_FormatsAllowed, RGBFF_R5G6B5PC | RGBFF_B8G8R8A8, TAG_END);
+    /* P96's default size limits can omit registered modes such as 1920x1080. */
+    struct List* list = p96AllocModeListTags(P96MA_MaxWidth, 32767, P96MA_MaxHeight, 32767,
+        P96MA_FormatsAllowed, RGBFF_R5G6B5PC | RGBFF_B8G8R8A8, TAG_END);
     ULONG result = MGL_SM_BESTMODE;
     if (list) {
         for (struct Node* node = list->lh_Head; node->ln_Succ; node = node->ln_Succ) {
@@ -157,6 +159,7 @@ void* MGLCreateContext(int x, int y, int width, int height)
     ULONG id = MGL_SM_WINDOWMODE;
     if (!contextOptions.window) {
         struct List* list = p96AllocModeListTags(P96MA_MinWidth, width, P96MA_MinHeight, height,
+            P96MA_MaxWidth, 32767, P96MA_MaxHeight, 32767,
             P96MA_FormatsAllowed, RGBFF_R5G6B5PC | RGBFF_B8G8R8A8, TAG_END);
         ULONG best = ~0UL;
         id = MGL_SM_BESTMODE;
