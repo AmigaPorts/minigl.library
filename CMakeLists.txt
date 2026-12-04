@@ -7,6 +7,10 @@ CPMGetPackage(MiniGLSDK)
 CPMGetPackage(MiniGLFrontend)
 CPMGetPackage(NvidiaCardSDK)
 
+if(NOT TARGET rtg3d)
+    CPMGetPackage(rtg3d.library)
+endif()
+
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
 endif()
@@ -99,5 +103,5 @@ target_compile_definitions(minigl.library PRIVATE
 target_compile_options(minigl.library PRIVATE -m68040 -m68881 -O2 -fno-builtin -fno-strict-aliasing -fomit-frame-pointer)
 target_link_options(minigl.library PRIVATE -m68040 -m68881 -nostartfiles)
 add_dependencies(minigl.library minigl)
-target_link_libraries(minigl.library PRIVATE minigl m)
+target_link_libraries(minigl.library PRIVATE rtg3d minigl m)
 install(PROGRAMS "$<TARGET_FILE:minigl.library>" DESTINATION Libs)
