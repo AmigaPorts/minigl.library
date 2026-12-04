@@ -1,8 +1,14 @@
 # minigl.library
 
-A 68k MiniGL V29 (ABI 5) library for AmigaOS 3.x. It uses `nvidia.card` to
-render textured triangles on the GeForce 8600 GT and GTX 960. Applications
-can render to a Picasso96 window or fullscreen.
+A 68k MiniGL V29 (ABI 5) library for AmigaOS 3.x and Picasso96.
+
+## Hardware support
+
+| GPU | Status | Driver |
+|---|---|---|
+| GeForce 8600 GT (G84) | Textured rendering in windows and fullscreen | `nvidia.card` |
+| GeForce GTX 960 (GM206) | Textured rendering in windows and fullscreen | `nvidia.card`, with the GTX 960 firmware installed |
+| Intel UHD Graphics 620 (Gen9) | In development. Prototype driver rendering is verified on hardware. MiniGL integration is pending. | `intelgfx.card` |
 
 Install `minigl.library` in `LIBS:` and `nvidia.card` in `LIBS:Picasso96/`.
 See the [driver installation instructions](https://github.com/AmigaPorts/nvidia.card#readme)
