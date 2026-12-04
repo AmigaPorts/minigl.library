@@ -277,6 +277,47 @@ static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int
     return TRUE;
 }
 
+static BOOL appendIndexedTriangles(struct TriangleBatch* batch, int count)
+{
+    enum { CACHE_SIZE = 32 };
+    struct {
+        int index;
+        struct G84ClipVertex clip;
+    } cache[CACHE_SIZE];
+
+    for (unsigned i = 0; i < CACHE_SIZE; ++i) {
+        cache[i].index = -1;
+    }
+
+    const MGLVertex* source = batch->context->VertexBuffer;
+    for (int i = 2; i < count; i += 3) {
+        if (!flushBatch(batch, 3)) {
+            return FALSE;
+        }
+
+        for (int j = i - 2; j <= i; ++j) {
+            int index = batch->indices[j];
+            unsigned slot = (unsigned)index % CACHE_SIZE;
+            const MGLVertex* in = &source[index];
+
+            if (cache[slot].index != index) {
+                cache[slot].index = index;
+                transformVertex(batch, &cache[slot].clip, in);
+                cache[slot].clip.rgba = packColor(&in->color);
+            }
+
+            unsigned dst = batch->count++;
+            batch->vertices[dst] = cache[slot].clip;
+            if (batch->coords) {
+                batch->coords[dst] = (struct G84TextureCoordinates){ in->v.u0, in->v.v0, in->v.u1, in->v.v1 };
+            }
+        }
+        cullTriangle(batch);
+    }
+
+    return TRUE;
+}
+
 struct StripVertex {
     struct G84ClipVertex clip;
     const MGLVertex* source;
@@ -386,9 +427,15 @@ BOOL submitGeometry(GLcontext context, GLenum mode, const int* indices, int coun
         }
         break;
     case GL_TRIANGLES:
-        for (int i = 2; i < count; i += 3) {
-            if (!appendTriangle(&stream, i - 2, i - 1, i, i)) {
+        if (indices && count >= 6 && context->ShadeModel != GL_FLAT) {
+            if (!appendIndexedTriangles(&stream, count)) {
                 return FALSE;
+            }
+        } else {
+            for (int i = 2; i < count; i += 3) {
+                if (!appendTriangle(&stream, i - 2, i - 1, i, i)) {
+                    return FALSE;
+                }
             }
         }
         break;
