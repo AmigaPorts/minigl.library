@@ -27,10 +27,17 @@ CPMDeclarePackage(MiniGLFrontend
     DOWNLOAD_ONLY YES
 )
 
-# NVIDIA triangle and tiled-surface interfaces used by the MiniGL frontend
+# NVIDIA drawing and queue interfaces used by the MiniGL frontend
 CPMDeclarePackage(NvidiaCardSDK
     NAME NvidiaCardSDK
     GITHUB_REPOSITORY AmigaPorts/nvidia.card
-    GIT_TAG 1422f1da84de4ad8d94ff270a8a7e2b785c19cc1
+    GIT_TAG 7ed5505467f54e7650688f85f1dd8b415945c876
     DOWNLOAD_ONLY YES
+)
+
+# Shared Picasso96 provider ABI
+CPMDeclarePackage(rtg3d.library
+  GIT_TAG d8006816d7fa4473330575786729dd342226fd6a
+  GITHUB_REPOSITORY AmigaPorts/rtg3d.library
+  EXCLUDE_FROM_ALL YES
 )

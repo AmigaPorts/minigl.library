@@ -90,7 +90,7 @@ BOOL resolveContext(struct NvidiaContext* nv)
         return FALSE;
     }
     if (!nv->tile_dirty) {
-        return TRUE;
+        return waitDrawableGpu(nv->drawable);
     }
     const struct G84RenderCommand cmd = { .state = &nv->render, .operation = NVIDIA_RENDER_STORE };
     if (!runDrawableCommand(nv->drawable, &cmd)) {
@@ -98,6 +98,15 @@ BOOL resolveContext(struct NvidiaContext* nv)
     }
     nv->tile_dirty = FALSE;
     return TRUE;
+}
+
+static BOOL runRenderWork(struct NvidiaContext* nv, const struct G84RenderCommand* cmd)
+{
+    // These contexts own the target and are already allowed to defer draws.
+    if (nv->gl.inputWindow && nv->gl.RequestedBuffers >= 2 && !nv->linear_locked) {
+        return queueDrawableCommand(nv->drawable, cmd);
+    }
+    return runDrawableCommand(nv->drawable, cmd);
 }
 
 BOOL submitPendingTriangles(struct NvidiaContext* nv)
@@ -114,7 +123,7 @@ BOOL submitPendingTriangles(struct NvidiaContext* nv)
         .count = nv->pending_count
     };
     nv->pending_count = 0;
-    if (!runDrawableCommand(nv->drawable, &cmd)) {
+    if (!runRenderWork(nv, &cmd)) {
         GLFlagError(&nv->gl, 1, GL_INVALID_OPERATION);
         return FALSE;
     }
@@ -241,7 +250,7 @@ void GLClear(GLcontext gl, GLbitfield mask)
             .color_value = { ((color >> 16) & 255) / 255.f, ((color >> 8) & 255) / 255.f,
                 (color & 255) / 255.f, (color >> 24) / 255.f } };
         if (cmd.clear_depth || cmd.clear_channels) {
-            if (!submitPendingTriangles(nv) || !runDrawableCommand(nv->drawable, &cmd)) {
+            if (!submitPendingTriangles(nv) || !runRenderWork(nv, &cmd)) {
                 GLFlagError(gl, 1, GL_INVALID_OPERATION);
                 return;
             }
@@ -264,6 +273,10 @@ void MGLFlushPendingRender(GLcontext gl)
 {
     struct NvidiaContext* nv = (struct NvidiaContext*)gl;
     if (!submitPendingTriangles(nv)) {
+        return;
+    }
+    if (!waitDrawableGpu(nv->drawable)) {
+        GLFlagError(gl, 1, GL_INVALID_OPERATION);
         return;
     }
     if (nv->linear_locked && !resolveContext(nv)) {

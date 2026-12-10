@@ -4,6 +4,8 @@
 
 struct Capture {
     struct G84ClipVertex vertices[6];
+    struct G84TextureCoordinates coords[6];
+    const struct G84TextureCoordinates* batch_coords;
     UWORD count;
 };
 
@@ -14,6 +16,9 @@ static BOOL capture(APTR data, const struct G84ClipVertex* vertices, UWORD count
         return FALSE;
     }
     for (UWORD i = 0; i < count; ++i) {
+        if (result->batch_coords) {
+            result->coords[result->count] = result->batch_coords[i];
+        }
         result->vertices[result->count++] = vertices[i];
     }
 
@@ -23,7 +28,7 @@ static BOOL capture(APTR data, const struct G84ClipVertex* vertices, UWORD count
 int main(void)
 {
     static struct GLcontext_t context;
-    MGLVertex vertices[4] = { 0 };
+    MGLVertex vertices[33] = { 0 };
     struct G84ClipVertex batch[3];
     struct Capture result = { 0 };
     const int order[] = { 0, 1, 2, 2, 1, 3 };
@@ -61,6 +66,24 @@ int main(void)
         }
     }
 
+    struct G84TextureCoordinates coords[3];
+    const int indexed[] = { 0, 1, 2, 1, 32, 0 };
+    context.VertexBufferPointer = 33;
+    vertices[32] = vertices[3];
+    vertices[32].v.u1 = 0.75f;
+    vertices[0].v.u1 = 0.25f;
+    result.count = 0;
+    result.batch_coords = coords;
+
+    if (!submitGeometry(&context, GL_TRIANGLES, indexed, 6, FALSE, batch, 3, capture, &result, coords)
+        || result.count != 6 || result.vertices[3].x != 2.0f || result.vertices[4].x != 6.0f
+        || result.vertices[4].rgba != 0xff0000ffUL || result.coords[4].s1 != 0.75f
+        || result.vertices[5].x != 0.0f || result.vertices[5].rgba != 0xff000000UL
+        || result.coords[5].s1 != 0.25f) {
+        return 20;
+    }
+
+    result.batch_coords = NULL;
     context.ShadeModel = GL_FLAT;
     vertices[2].bx = 9.0f;
     const int reversed[] = { 3, 2, 1, 0 };
@@ -81,6 +104,6 @@ int main(void)
         return 20;
     }
 
-    puts("MiniGL matrices, homogeneous W, strip winding and flat quad colors passed.");
+    puts("MiniGL matrices, homogeneous W, strip winding, indexed triangles and flat quad colors passed.");
     return 0;
 }

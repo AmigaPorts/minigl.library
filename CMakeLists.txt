@@ -1,11 +1,15 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(minigl.library LANGUAGES C ASM VERSION 29.1)
+project(minigl.library LANGUAGES C ASM VERSION 29.2)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(CPM-init)
 CPMGetPackage(MiniGLSDK)
 CPMGetPackage(MiniGLFrontend)
 CPMGetPackage(NvidiaCardSDK)
+
+if(NOT TARGET rtg3d)
+    CPMGetPackage(rtg3d.library)
+endif()
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
@@ -26,6 +30,7 @@ target_compile_options(minigl_dispatch PRIVATE -m68040 -fomit-frame-pointer)
 
 add_library(minigl_geometry STATIC
     src/drawable.c
+    src/fixed_shader.c
     src/geometry.c
     "${MiniGLFrontend_SOURCE_DIR}/gl/src/matrix.c"
     "${MiniGLFrontend_SOURCE_DIR}/gl/src/viewport.c"
@@ -82,6 +87,7 @@ add_executable(minigl.library
     src/display.c
     src/draw.c
     src/drawable.c
+    src/fixed_shader.c
     src/geometry.c
     src/runtime.c
     src/state.c
@@ -99,5 +105,5 @@ target_compile_definitions(minigl.library PRIVATE
 target_compile_options(minigl.library PRIVATE -m68040 -m68881 -O2 -fno-builtin -fno-strict-aliasing -fomit-frame-pointer)
 target_link_options(minigl.library PRIVATE -m68040 -m68881 -nostartfiles)
 add_dependencies(minigl.library minigl)
-target_link_libraries(minigl.library PRIVATE minigl m)
+target_link_libraries(minigl.library PRIVATE rtg3d minigl m)
 install(PROGRAMS "$<TARGET_FILE:minigl.library>" DESTINATION Libs)

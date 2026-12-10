@@ -618,6 +618,10 @@ void GLTexSubImage2D(GLcontext gl, GLenum target, GLint level, GLint x, GLint y,
         nv->pending_state.textures[1].rgba == image->data) && !submitPendingTriangles(nv)) {
         return;
     }
+    if (!waitDrawableGpu(nv->drawable)) {
+        GLFlagError(gl, 1, GL_INVALID_OPERATION);
+        return;
+    }
     upload(gl, image, x, y, width, height, format, type, pixels, image->opaque);
 }
 #define MGL_TEXTURE_GEN_MODE_SPEC 0x2500

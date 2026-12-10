@@ -61,6 +61,9 @@ static struct NvidiaContext* createContext(struct WindowDrawable* draw, struct W
     GLDepthRange(gl, 0.0, 1.0);
     GLViewport(gl, 0, 0, target->width, target->height);
     GLScissor(gl, 0, 0, target->width, target->height);
+    if (window && gl->RequestedBuffers >= 2) {
+        prepareDrawableQueue(draw);
+    }
     return nv;
 }
 
