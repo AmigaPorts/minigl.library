@@ -30,6 +30,7 @@ target_compile_options(minigl_dispatch PRIVATE -m68040 -fomit-frame-pointer)
 
 add_library(minigl_geometry STATIC
     src/drawable.c
+    src/rtg_drawable.c
     src/fixed_shader.c
     src/geometry.c
     "${MiniGLFrontend_SOURCE_DIR}/gl/src/matrix.c"
@@ -37,6 +38,8 @@ add_library(minigl_geometry STATIC
 )
 target_include_directories(minigl_geometry PUBLIC include/internal "${MiniGLFrontend_SOURCE_DIR}/gl/include" "${NvidiaCardSDK_SOURCE_DIR}/include")
 target_compile_options(minigl_geometry PRIVATE -m68040 -O2 -fno-strict-aliasing -fomit-frame-pointer -Wall -Wextra)
+
+target_link_libraries(minigl_geometry PRIVATE rtg3d)
 
 add_executable(minigl_geometry_check tests/geometry.c)
 target_compile_options(minigl_geometry_check PRIVATE -m68040)
@@ -87,6 +90,7 @@ add_executable(minigl.library
     src/display.c
     src/draw.c
     src/drawable.c
+    src/rtg_drawable.c
     src/fixed_shader.c
     src/geometry.c
     src/runtime.c
@@ -107,3 +111,28 @@ target_link_options(minigl.library PRIVATE -m68040 -m68881 -nostartfiles)
 add_dependencies(minigl.library minigl)
 target_link_libraries(minigl.library PRIVATE rtg3d minigl m)
 install(PROGRAMS "$<TARGET_FILE:minigl.library>" DESTINATION Libs)
+
+add_executable(MiniGLRTGCheck tests/rtg_owner.c)
+target_compile_options(MiniGLRTGCheck PRIVATE -m68040 -m68881)
+target_link_options(MiniGLRTGCheck PRIVATE -m68040 -m68881)
+target_link_libraries(MiniGLRTGCheck PRIVATE minigl_dispatch rtg3d)
+
+add_executable(MiniGLRTGPixels tests/rtg_pixels.c)
+target_compile_options(MiniGLRTGPixels PRIVATE -m68040 -m68881 -Wall -Wextra)
+target_link_options(MiniGLRTGPixels PRIVATE -m68040 -m68881)
+target_link_libraries(MiniGLRTGPixels PRIVATE minigl_dispatch rtg3d)
+
+add_executable(MiniGLModePixels EXCLUDE_FROM_ALL tests/rtg_mode_pixels.c)
+target_compile_options(MiniGLModePixels PRIVATE -m68040 -m68881 -Wall -Wextra -Werror)
+target_link_options(MiniGLModePixels PRIVATE -m68040 -m68881)
+target_link_libraries(MiniGLModePixels PRIVATE minigl_dispatch)
+
+add_executable(MiniGLModes EXCLUDE_FROM_ALL tests/rtg_modes.c)
+target_compile_options(MiniGLModes PRIVATE -m68040 -m68881 -Wall -Wextra -Werror)
+target_link_options(MiniGLModes PRIVATE -m68040 -m68881)
+target_link_libraries(MiniGLModes PRIVATE minigl_dispatch)
+
+add_executable(MiniGLPrivatePixels EXCLUDE_FROM_ALL tests/rtg_private_pixels.c)
+target_compile_options(MiniGLPrivatePixels PRIVATE -m68040 -m68881 -Wall -Wextra -Werror)
+target_link_options(MiniGLPrivatePixels PRIVATE -m68040 -m68881)
+target_link_libraries(MiniGLPrivatePixels PRIVATE minigl_dispatch)

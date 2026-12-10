@@ -1,5 +1,6 @@
 /* The Hyperion MiniGL Open Source License applies to this frontend. */
 #include "context.h"
+#include "rtg_drawable.h"
 #include <mgl/clip.h>
 #include <libraries/Picasso96.h>
 #include <stdint.h>
@@ -170,12 +171,85 @@ static BOOL drawBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD c
         submitPendingTriangles(nv);
 }
 
+struct ProviderDraw {
+    struct NvidiaContext* nv;
+    struct RTGBoundImage bindings[2];
+    struct RTG3DRasterState raster;
+};
+
+static BOOL providerBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD count)
+{
+    struct ProviderDraw* draw = opaque;
+    struct NvidiaContext* nv = draw->nv;
+    for (unsigned i = 0; i < count && nv->texture_units; ++i) {
+        if (nv->source_unit[0] == 1) {
+            nv->coordinates[i].s0 = nv->coordinates[i].s1;
+            nv->coordinates[i].t0 = nv->coordinates[i].t1;
+        }
+        if (nv->replace_color) {
+            nv->batch[i].rgba |= nv->replace_color == 7 ? 0x00ffffffUL : 0xffffffffUL;
+        }
+    }
+    return drawRTGTriangles(drawableProvider(nv->drawable), vertices, count, sizeof(*vertices),
+        offsetof(struct G84ClipVertex, rgba), &draw->raster, nv->coordinates, draw->bindings,
+        nv->texture_units);
+}
+
+static BOOL providerDraw(struct NvidiaContext* nv, GLenum mode, const int* indices, int count, BOOL clipped)
+{
+    GLcontext gl = &nv->gl;
+    if (gl->Lighting_State || gl->Fog_State || gl->AlphaTest_State || gl->PolygonOffsetFill_State) {
+        return FALSE;
+    }
+    const struct G84DrawTarget* t = windowDrawTarget(nv->drawable);
+    struct ProviderDraw draw = {.nv = nv, .raster = {.size = sizeof(draw.raster),
+        .flags = RTG3D_RASTER_SCISSOR,
+        .viewport = {gl->ViewportBox[0], gl->ViewportBox[1], gl->ViewportBox[2], gl->ViewportBox[3]},
+        .scissor = {t->scissor_x, t->height - t->scissor_y - t->scissor_height, t->scissor_width,
+            t->scissor_height},
+        .depthNear = t->translate[2] - t->scale[2], .depthFar = t->translate[2] + t->scale[2],
+        .colorWriteMask = !!gl->ColorMaskR | (!!gl->ColorMaskG << 1) |
+            (!!gl->ColorMaskB << 2) | (!!gl->ColorMaskA << 3)}};
+    if (gl->DepthTest_State) {
+        draw.raster.flags |= RTG3D_RASTER_DEPTH_TEST | (gl->DepthMask ? RTG3D_RASTER_DEPTH_WRITE : 0);
+        draw.raster.depthCompare = GL_NEVER + gl->backend.zmode;
+    }
+    if (gl->Blend_State) {
+        static const UWORD equations[] = {0x8006, 0x800a, 0x800b, 0x8007, 0x8008};
+        unsigned rgb = gl->backend.blend_color_equation;
+        unsigned alpha = gl->backend.blend_alpha_equation;
+        if (rgb >= 5 || alpha >= 5) {
+            return FALSE;
+        }
+        draw.raster.flags |= RTG3D_RASTER_BLEND;
+        draw.raster.blendSrcRGB = gl->CurBlendSrc;
+        draw.raster.blendDestRGB = gl->CurBlendDst;
+        draw.raster.blendSrcAlpha = gl->SrcAlpha;
+        draw.raster.blendDestAlpha = gl->DstAlpha;
+        draw.raster.blendEquationRGB = equations[rgb];
+        draw.raster.blendEquationAlpha = equations[alpha];
+    }
+    if (!bindContextTextures(nv) || !bindProviderTextures(nv, draw.bindings)) {
+        return FALSE;
+    }
+    return submitGeometry(gl, mode, indices, count, clipped, nv->batch, NVIDIA_TRIANGLE_BATCH_MAX,
+        providerBatch, &draw, nv->texture_units ? nv->coordinates : NULL);
+}
+
 static void draw(GLcontext gl, GLenum mode, const int* indices, int count, BOOL clipped)
 {
     struct NvidiaContext* nv = (struct NvidiaContext*)gl;
     struct G84DrawTarget* target = windowDrawTarget(nv->drawable);
     setDrawRegion(target, gl);
     if (!target->scissor_width || !target->scissor_height || gl->DrawBufferMode == GL_NONE) {
+        return;
+    }
+    if (drawableProvider(nv->drawable)) {
+        if (providerDraw(nv, mode, indices, count, clipped)) {
+            nv->dirty = TRUE;
+        } else {
+            GLFlagError(gl, 1, GL_INVALID_OPERATION);
+        }
         return;
     }
     BOOL pipeline = hasDrawablePipeline(nv->drawable);
@@ -236,6 +310,33 @@ void GLClear(GLcontext gl, GLbitfield mask)
         return;
     }
     struct NvidiaContext* nv = (struct NvidiaContext*)gl;
+    struct RTGDrawable* provider = drawableProvider(nv->drawable);
+    if (provider) {
+        struct G84DrawTarget* t = windowDrawTarget(nv->drawable);
+        setClearRegion(t, gl);
+        ULONG rgba = gl->ClearColor;
+        struct RTG3DClear clear = {.mask = mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT),
+            .rect = {t->scissor_x, t->height - t->scissor_y - t->scissor_height,
+                t->scissor_width, t->scissor_height}, .depth = gl->ClearDepth,
+            .color = {((rgba >> 16) & 255) / 255.f, ((rgba >> 8) & 255) / 255.f,
+                (rgba & 255) / 255.f, (rgba >> 24) / 255.f},
+            .colorWriteMask = !!gl->ColorMaskR | (!!gl->ColorMaskG << 1) |
+                (!!gl->ColorMaskB << 2) | (!!gl->ColorMaskA << 3)};
+        if (!gl->DepthMask || !hasRTGDepth(provider)) {
+            clear.mask &= ~GL_DEPTH_BUFFER_BIT;
+        }
+        if (gl->DrawBufferMode == GL_NONE || !clear.colorWriteMask) {
+            clear.mask &= ~GL_COLOR_BUFFER_BIT;
+        }
+        if (clear.mask && t->scissor_width && t->scissor_height) {
+            if (!clearRTGDrawable(provider, &clear)) {
+                GLFlagError(gl, 1, GL_INVALID_OPERATION);
+            } else if (clear.mask & GL_COLOR_BUFFER_BIT) {
+                nv->dirty = TRUE;
+            }
+        }
+        return;
+    }
     if (hasDrawablePipeline(nv->drawable)) {
         setClearRegion(windowDrawTarget(nv->drawable), gl);
         ULONG color = gl->ClearColor;

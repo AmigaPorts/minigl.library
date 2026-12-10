@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "drawable.h"
+#include "rtg_drawable.h"
+#include <stddef.h>
 #include "fixed_shader.h"
 
 #define __NOLIBBASE__
 #include <boardinfo.h>
 #include <exec/memory.h>
+#include <graphics/displayinfo.h>
 #include <intuition/intuition.h>
 #include <proto/Picasso96.h>
 #include <proto/exec.h>
@@ -15,6 +18,7 @@
 struct WindowDrawable {
     struct ExecBase* sys;
     struct Library* card;
+    struct RTGDrawable* provider;
     struct Library* p96;
     struct Library* layers;
     struct GfxBase* graphics;
@@ -46,6 +50,11 @@ struct Presentation {
     BOOL completed;
 };
 
+struct RTGDrawable* drawableProvider(struct WindowDrawable* drawable)
+{
+    return drawable->provider;
+}
+
 struct G84DrawTarget* windowDrawTarget(struct WindowDrawable* drawable)
 {
     return &drawable->target;
@@ -53,11 +62,20 @@ struct G84DrawTarget* windowDrawTarget(struct WindowDrawable* drawable)
 
 APTR allocDrawableMemory(struct WindowDrawable* drawable, ULONG size)
 {
+    if (drawable->provider) {
+        struct ExecBase* SysBase = drawable->sys;
+        return AllocVec(size, MEMF_ANY);
+    }
     return drawable->board->AllocCardMem(drawable->board, size, FALSE, FALSE, 0, NULL, RGBFB_NONE);
 }
 
 void freeDrawableMemory(struct WindowDrawable* drawable, APTR memory)
 {
+    if (drawable->provider) {
+        struct ExecBase* SysBase = drawable->sys;
+        FreeVec(memory);
+        return;
+    }
     if (waitDrawableGpu(drawable)) {
         drawable->board->FreeCardMem(drawable->board, memory);
     }
@@ -65,6 +83,9 @@ void freeDrawableMemory(struct WindowDrawable* drawable, APTR memory)
 
 struct RenderInfo* lockDrawSurface(struct WindowDrawable* drawable)
 {
+    if (drawable->provider) {
+        return NULL;
+    }
     if (drawable->bitmap && !drawable->lock_count) {
         struct Library* P96Base = drawable->p96;
         drawable->bitmap_lock = p96LockBitMap(drawable->bitmap, (UBYTE*)&drawable->back, sizeof(drawable->back));
@@ -93,6 +114,9 @@ void unlockDrawSurface(struct WindowDrawable* drawable)
 
 const char* drawableName(const struct WindowDrawable* drawable)
 {
+    if (drawable && drawable->provider) {
+        return "Picasso96 RTG3D";
+    }
     return drawable && drawable->board && drawable->board->BoardName ?
         (const char*)drawable->board->BoardName : "NVIDIA";
 }
@@ -104,7 +128,7 @@ BOOL hasDrawablePipeline(struct WindowDrawable* drawable)
 
 void prepareDrawableQueue(struct WindowDrawable* drawable)
 {
-    if (!nvidiaHasAsyncInterface(drawable->card) || nvidiaProgramTarget(drawable->card, &drawable->back) != 0x126) {
+    if (drawable->provider || !nvidiaHasAsyncInterface(drawable->card) || nvidiaProgramTarget(drawable->card, &drawable->back) != 0x126) {
         return;
     }
 
@@ -136,6 +160,9 @@ static BOOL retireFence(struct WindowDrawable* drawable, const struct NvidiaBatc
 
 BOOL waitDrawableGpu(struct WindowDrawable* drawable)
 {
+    if (drawable->provider) {
+        return waitRTGDrawable(drawable->provider);
+    }
     if (drawable->latest.board) {
         retireFence(drawable, &drawable->latest);
         drawable->latest = (struct NvidiaBatchFence){0};
@@ -263,7 +290,7 @@ BOOL resizeWindowDrawable(struct WindowDrawable* drawable, UWORD width, UWORD he
     if (width == drawable->target.width && height == drawable->target.height) {
         return TRUE;
     }
-    if (drawable->bitmap || drawable->lock_count || !waitDrawableGpu(drawable)) {
+    if (drawable->provider || drawable->bitmap || drawable->lock_count || !waitDrawableGpu(drawable)) {
         return FALSE;
     }
 
@@ -304,6 +331,10 @@ void closeWindowDrawable(struct WindowDrawable* drawable)
     }
 
     struct ExecBase* SysBase = drawable->sys;
+    if (drawable->provider) {
+        closeRTGDrawable(drawable->provider);
+        drawable->provider = NULL;
+    }
     BOOL retired = waitDrawableGpu(drawable);
     for (unsigned i = 0; i < 3; ++i) {
         nvidiaDeleteProgram(drawable->card, drawable->fixed[i]);
@@ -331,7 +362,7 @@ void closeWindowDrawable(struct WindowDrawable* drawable)
     FreeMem(drawable, sizeof(*drawable));
 }
 
-static struct WindowDrawable* openDrawable(struct ExecBase* SysBase, struct Window* window, struct BitMap* bitmap)
+static struct WindowDrawable* openDrawable(struct ExecBase* SysBase, struct Window* window, struct BitMap* bitmap, BOOL fullscreen)
 {
     if (!bitmap) {
         return NULL;
@@ -343,10 +374,34 @@ static struct WindowDrawable* openDrawable(struct ExecBase* SysBase, struct Wind
     }
     drawable->sys = SysBase;
     drawable->window = window;
-    drawable->card = OpenLibrary("nvidia.card", 1);
+
     drawable->p96 = OpenLibrary("Picasso96API.library", 2);
     drawable->layers = OpenLibrary("layers.library", 39);
     drawable->graphics = (struct GfxBase*)OpenLibrary("graphics.library", 39);
+    if (drawable->p96 && drawable->layers && drawable->graphics) {
+        struct Library* P96Base = drawable->p96;
+        LONG width = window ? window->Width - window->BorderLeft - window->BorderRight :
+            (LONG)p96GetBitMapAttr(bitmap, P96BMA_WIDTH);
+        LONG height = window ? window->Height - window->BorderTop - window->BorderBottom :
+            (LONG)p96GetBitMapAttr(bitmap, P96BMA_HEIGHT);
+        if (width > 0 && height > 0 && width <= 32767 && height <= 32767) {
+            struct GfxBase* GfxBase = drawable->graphics;
+            ULONG mode = window ? GetVPModeID(&window->WScreen->ViewPort) : INVALID_ID;
+            LONG rc = openRTGDrawable(bitmap, mode, fullscreen ? NULL : window, width, height, &drawable->provider);
+            if (rc == RTG3D_OK) {
+                drawable->bitmap = window ? NULL : bitmap;
+                drawable->target.width = width;
+                drawable->target.height = height;
+                drawable->target.surface = &drawable->back;
+                return drawable;
+            }
+            if (rc != RTG3D_NO_PROVIDER) {
+                closeWindowDrawable(drawable);
+                return NULL;
+            }
+        }
+    }
+    drawable->card = OpenLibrary("nvidia.card", 1);
     if (nvidiaHasDrawingInterface(drawable->card) && drawable->p96 && drawable->layers && drawable->graphics) {
         struct Library* P96Base = drawable->p96;
         struct RenderInfo front = {0};
@@ -381,14 +436,14 @@ static struct WindowDrawable* openDrawable(struct ExecBase* SysBase, struct Wind
     return NULL;
 }
 
-struct WindowDrawable* openWindowDrawable(struct ExecBase* sys, struct Window* window)
+struct WindowDrawable* openWindowDrawable(struct ExecBase* sys, struct Window* window, BOOL fullscreen)
 {
-    return window && window->WScreen && window->RPort ? openDrawable(sys, window, window->WScreen->RastPort.BitMap) : NULL;
+    return window && window->WScreen && window->RPort ? openDrawable(sys, window, window->WScreen->RastPort.BitMap, fullscreen) : NULL;
 }
 
 struct WindowDrawable* openBitMapDrawable(struct ExecBase* sys, struct BitMap* bitmap)
 {
-    return openDrawable(sys, NULL, bitmap);
+    return openDrawable(sys, NULL, bitmap, FALSE);
 }
 
 void clearWindowDrawable(struct WindowDrawable* drawable, UBYTE red, UBYTE green, UBYTE blue, UBYTE alpha)
@@ -456,6 +511,9 @@ static ULONG presentClip(struct Hook* hook asm("a0"), const struct ClipMessage* 
 
 BOOL presentWindowDrawable(struct WindowDrawable* drawable)
 {
+    if (drawable->provider) {
+        return presentRTGDrawable(drawable->provider);
+    }
     if (drawable->bitmap) {
         return TRUE;
     }

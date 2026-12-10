@@ -9,7 +9,7 @@
 #include <proto/exec.h>
 #include <string.h>
 
-static const char vertex[] =
+const char fixedVertexSource[] =
     "#version 300 es\n"
     "layout(location = 0) in vec4 position;\n"
     "layout(location = 1) in float packedColor;\n"
@@ -23,7 +23,7 @@ static const char vertex[] =
     "    uv = coordinates;\n"
     "}\n";
 
-static const char* const fragments[] = {
+const char* const fixedFragmentSources[] = {
     "#version 300 es\n"
     "precision highp float;\n"
     "in vec4 color;\n"
@@ -53,7 +53,7 @@ struct ShaderImage {
     ULONG size;
 };
 
-static struct ShaderImage cache[sizeof(fragments) / sizeof(*fragments)];
+static struct ShaderImage cache[sizeof(fixedFragmentSources) / sizeof(*fixedFragmentSources)];
 
 static BOOL writeSource(const char* path, const char* text)
 {
@@ -166,7 +166,7 @@ static struct ShaderImage compileShader(unsigned textures)
     end = append(append(end, bindings), " ");
     append(end, program);
 
-    if (writeSource(vs, vertex) && writeSource(fs, fragments[textures]) &&
+    if (writeSource(vs, fixedVertexSource) && writeSource(fs, fixedFragmentSources[textures]) &&
         writeSource(bindings, "") && runCompiler(command)) {
         image = readImage(program);
     }

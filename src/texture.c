@@ -2,6 +2,7 @@
  * Copyright 1999–2002 Hyperion, 2025–2026 Dennis van der Boon.
  * The Hyperion MiniGL Open Source License applies; see LICENSE. */
 #include "context.h"
+#include "rtg_drawable.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,6 +18,8 @@ struct TextureLevel {
 
 struct Texture {
     V3DTexture state;
+    struct RTGImage* providerImage;
+    unsigned providerLevels;
     struct TextureLevel levels[13];
 };
 
@@ -384,6 +387,7 @@ static void releaseTexture(GLcontext gl, GLuint name)
 {
     struct Texture* texture = (struct Texture*)gl->textureObjects[name];
     if (texture) {
+        releaseRTGImage(drawableProvider(((struct NvidiaContext*)gl)->drawable), texture->providerImage);
         for (unsigned i = 0; i < 13; ++i) {
             releaseLevel((struct NvidiaContext*)gl, &texture->levels[i]);
         }
@@ -578,6 +582,8 @@ void GLTexImage2D(GLcontext gl, GLenum target, GLint level, GLint internalformat
         }
         return;
     }
+    releaseRTGImage(drawableProvider(nv->drawable), texture->providerImage);
+    texture->providerImage = NULL;
     releaseLevel(nv, &texture->levels[level]);
     texture->levels[level] = image;
     if (image.allocation) {
@@ -618,11 +624,14 @@ void GLTexSubImage2D(GLcontext gl, GLenum target, GLint level, GLint x, GLint y,
         nv->pending_state.textures[1].rgba == image->data) && !submitPendingTriangles(nv)) {
         return;
     }
-    if (!waitDrawableGpu(nv->drawable)) {
+    if (!drawableProvider(nv->drawable) && !waitDrawableGpu(nv->drawable)) {
         GLFlagError(gl, 1, GL_INVALID_OPERATION);
         return;
     }
-    upload(gl, image, x, y, width, height, format, type, pixels, image->opaque);
+    if (upload(gl, image, x, y, width, height, format, type, pixels, image->opaque)) {
+        releaseRTGImage(drawableProvider(nv->drawable), texture->providerImage);
+        texture->providerImage = NULL;
+    }
 }
 #define MGL_TEXTURE_GEN_MODE_SPEC 0x2500
 static GLubyte *tex_ReadFramebufferRGBA(GLcontext context, GLint x, GLint y,
@@ -1079,6 +1088,54 @@ BOOL bindContextTextures(struct NvidiaContext* nv)
             .min_linear = tex->state.min_filter == V3D_TEXFILTER_LINEAR || tex->state.min_filter == V3D_TEXFILTER_LINEAR_MIPMAP,
             .mag_linear = tex->state.mag_filter == V3D_TEXFILTER_LINEAR
         };
+    }
+    return TRUE;
+}
+
+BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindings)
+{
+    struct RTGDrawable* owner = drawableProvider(nv->drawable);
+    GLcontext gl = &nv->gl;
+    for (unsigned i = 0; i < nv->texture_units; ++i) {
+        unsigned unit = nv->source_unit[i];
+        struct Texture* texture = (struct Texture*)gl->textureObjects[unit ? gl->VirtualBinding : gl->CurrentBinding];
+        const V3DTexture* state = &texture->state;
+        BOOL mip = state->min_filter == V3D_TEXFILTER_NEAREST_MIPMAP ||
+            state->min_filter == V3D_TEXFILTER_LINEAR_MIPMAP;
+        BOOL linear = state->min_filter == V3D_TEXFILTER_LINEAR ||
+            state->min_filter == V3D_TEXFILTER_LINEAR_MIPMAP;
+        unsigned width = texture->levels[0].width, height = texture->levels[0].height;
+        unsigned count = 0;
+        struct RTGImageLevel levels[13];
+        for (;;) {
+            if (count == 13) {
+                return FALSE;
+            }
+            const struct TextureLevel* level = &texture->levels[count];
+            if (level->width != width || level->height != height || !level->data) {
+                return FALSE;
+            }
+            levels[count++] = (struct RTGImageLevel){level->data, width, height, level->pitch};
+            if (!mip || (width == 1 && height == 1)) {
+                break;
+            }
+            width = width > 1 ? width / 2 : 1;
+            height = height > 1 ? height / 2 : 1;
+        }
+        if (!texture->providerImage || texture->providerLevels != count) {
+            struct RTGImage* next = createRTGImage(owner, levels, count);
+            if (!next) {
+                return FALSE;
+            }
+            releaseRTGImage(owner, texture->providerImage);
+            texture->providerImage = next;
+            texture->providerLevels = count;
+        }
+        bindings[i] = (struct RTGBoundImage){.image = texture->providerImage, .sampler = {
+            .minFilter = mip ? 0x2700 + linear + 2 * !state->mip_filter_nearest : GL_NEAREST + linear,
+            .magFilter = state->mag_filter == V3D_TEXFILTER_LINEAR ? GL_LINEAR : GL_NEAREST,
+            .wrapS = state->wrap_s == V3D_TEXWRAP_REPEAT ? GL_REPEAT : 0x812f,
+            .wrapT = state->wrap_t == V3D_TEXWRAP_REPEAT ? GL_REPEAT : 0x812f}};
     }
     return TRUE;
 }

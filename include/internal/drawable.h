@@ -7,9 +7,10 @@ struct ExecBase;
 struct Window;
 struct BitMap;
 struct WindowDrawable;
+struct RTGDrawable* drawableProvider(struct WindowDrawable* drawable);
 
 /* The application retains its window and keeps it alive for the drawable. */
-struct WindowDrawable* openWindowDrawable(struct ExecBase* sys, struct Window* window);
+struct WindowDrawable* openWindowDrawable(struct ExecBase* sys, struct Window* window, BOOL fullscreen);
 struct WindowDrawable* openBitMapDrawable(struct ExecBase* sys, struct BitMap* bitmap);
 struct RenderInfo* lockDrawSurface(struct WindowDrawable* drawable);
 void unlockDrawSurface(struct WindowDrawable* drawable);
