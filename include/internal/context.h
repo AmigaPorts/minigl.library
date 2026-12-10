@@ -41,6 +41,8 @@ struct ContextOptions {
 extern struct ContextOptions contextOptions;
 void resetContextOptions(void);
 void initContextState(GLcontext context);
+struct RTGBoundImage;
+BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindings);
 BOOL bindContextTextures(struct NvidiaContext* nv);
 BOOL resolveContext(struct NvidiaContext* nv);
 BOOL submitPendingTriangles(struct NvidiaContext* nv);

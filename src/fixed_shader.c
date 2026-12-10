@@ -1,0 +1,218 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "fixed_shader.h"
+
+#include <dos/dos.h>
+#include <dos/dostags.h>
+#include <exec/memory.h>
+#include <exec/tasks.h>
+#include <proto/dos.h>
+#include <proto/exec.h>
+#include <string.h>
+
+const char fixedVertexSource[] =
+    "#version 300 es\n"
+    "layout(location = 0) in vec4 position;\n"
+    "layout(location = 1) in float packedColor;\n"
+    "layout(location = 2) in vec4 coordinates;\n"
+    "out highp vec4 color;\n"
+    "out highp vec4 uv;\n"
+    "void main() {\n"
+    "    gl_Position = position;\n"
+    "    uint rgba = floatBitsToUint(packedColor);\n"
+    "    color = vec4(uvec4(rgba, rgba >> 8u, rgba >> 16u, rgba >> 24u) & 255u) / 255.0;\n"
+    "    uv = coordinates;\n"
+    "}\n";
+
+const char* const fixedFragmentSources[] = {
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec4 color;\n"
+    "out vec4 result;\n"
+    "void main() { result = color; }\n",
+
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec4 color;\n"
+    "in vec4 uv;\n"
+    "uniform sampler2D firstImage;\n"
+    "out vec4 result;\n"
+    "void main() { result = color * texture(firstImage, uv.xy); }\n",
+
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec4 color;\n"
+    "in vec4 uv;\n"
+    "uniform sampler2D firstImage;\n"
+    "uniform sampler2D secondImage;\n"
+    "out vec4 result;\n"
+    "void main() { result = color * texture(firstImage, uv.xy) * texture(secondImage, uv.zw); }\n"
+};
+
+struct ShaderImage {
+    UBYTE* data;
+    ULONG size;
+};
+
+static struct ShaderImage cache[sizeof(fixedFragmentSources) / sizeof(*fixedFragmentSources)];
+
+static BOOL writeSource(const char* path, const char* text)
+{
+    BPTR file = Open((STRPTR)path, MODE_NEWFILE);
+    if (!file) {
+        return FALSE;
+    }
+
+    LONG size = strlen(text);
+    BOOL ok = !size || Write(file, (APTR)text, size) == size;
+    return Close(file) && ok;
+}
+
+static struct ShaderImage readImage(const char* path)
+{
+    struct ShaderImage image = {0};
+    BPTR file = Open((STRPTR)path, MODE_OLDFILE);
+    if (!file) {
+        return image;
+    }
+
+    if (Seek(file, 0, OFFSET_END) != -1) {
+        LONG size = Seek(file, 0, OFFSET_BEGINNING);
+        if (size > 0 && size <= 4096) {
+            image.data = AllocVec(size, MEMF_ANY);
+            if (image.data && Read(file, image.data, size) == size) {
+                image.size = size;
+            } else {
+                FreeVec(image.data);
+                image.data = NULL;
+            }
+        }
+    }
+
+    Close(file);
+    return image;
+}
+
+static BOOL runCompiler(const char* command)
+{
+    BPTR input = Open("NIL:", MODE_OLDFILE);
+    BPTR output = Open("NIL:", MODE_NEWFILE);
+    BOOL ok = FALSE;
+
+    if (input && output) {
+        const struct TagItem tags[] = {
+            {SYS_Input, input}, {SYS_Output, output}, {NP_StackSize, 4UL * 1024 * 1024},
+            {NP_WindowPtr, (ULONG)-1}, {TAG_DONE, 0}
+        };
+        ok = SystemTagList((STRPTR)command, tags) == 0;
+    }
+
+    if (output) {
+        Close(output);
+    }
+    if (input) {
+        Close(input);
+    }
+    return ok;
+}
+
+static char* append(char* end, const char* text)
+{
+    while ((*end = *text++) != '\0') {
+        ++end;
+    }
+    return end;
+}
+
+static void makePath(char* path, const char* directory, const char* name)
+{
+    append(append(path, directory), name);
+}
+
+static struct ShaderImage compileShader(unsigned textures)
+{
+    struct ShaderImage image = {0};
+    struct Task* task = FindTask(NULL);
+    if (task->tc_Node.ln_Type != NT_PROCESS) {
+        return image;
+    }
+
+    BPTR compiler = Lock("LIBS:gm206glslc", ACCESS_READ);
+    if (!compiler) {
+        return image;
+    }
+    UnLock(compiler);
+
+    static const char digits[] = "0123456789abcdef";
+    char directory[] = "RAM:MiniGL-00000000";
+    for (unsigned i = 0; i < 8; ++i) {
+        directory[sizeof(directory) - 2 - i] = digits[((ULONG)task >> (4 * i)) & 15];
+    }
+    BPTR lock = CreateDir(directory);
+    if (!lock) {
+        return image;
+    }
+    UnLock(lock);
+
+    char vs[32], fs[32], bindings[32], program[32];
+    makePath(vs, directory, "/fixed.vert");
+    makePath(fs, directory, "/fixed.frag");
+    makePath(bindings, directory, "/bindings");
+    makePath(program, directory, "/fixed.nvgp");
+
+    char command[sizeof("LIBS:gm206glslc ES300 ") + sizeof(vs) + sizeof(fs) + sizeof(bindings) + sizeof(program)];
+    char* end = append(command, "LIBS:gm206glslc ES300 ");
+    end = append(append(end, vs), " ");
+    end = append(append(end, fs), " ");
+    end = append(append(end, bindings), " ");
+    append(end, program);
+
+    if (writeSource(vs, fixedVertexSource) && writeSource(fs, fixedFragmentSources[textures]) &&
+        writeSource(bindings, "") && runCompiler(command)) {
+        image = readImage(program);
+    }
+
+    DeleteFile(program);
+    DeleteFile(bindings);
+    DeleteFile(fs);
+    DeleteFile(vs);
+    DeleteFile(directory);
+    return image;
+}
+
+struct NvidiaProgramHandle* createFixedShader(struct Library* card, const struct RenderInfo* surface,
+    unsigned textures)
+{
+    if (textures >= sizeof(cache) / sizeof(*cache)) {
+        return NULL;
+    }
+
+    Forbid();
+    struct ShaderImage image = cache[textures];
+    Permit();
+
+    if (!image.size) {
+        struct ShaderImage compiled = compileShader(textures);
+        if (!compiled.size) {
+            return NULL;
+        }
+
+        Forbid();
+        if (!cache[textures].size) {
+            cache[textures] = compiled;
+            compiled.data = NULL;
+        }
+        image = cache[textures];
+        Permit();
+        FreeVec(compiled.data);
+    }
+
+    return nvidiaCreateProgram(card, surface, image.data, image.size);
+}
+
+void freeFixedShaders(void)
+{
+    for (unsigned i = 0; i < sizeof(cache) / sizeof(*cache); ++i) {
+        FreeVec(cache[i].data);
+        cache[i] = (struct ShaderImage){0};
+    }
+}

@@ -1,5 +1,6 @@
 /* The Hyperion MiniGL Open Source License applies to this frontend. */
 #include "context.h"
+#include "rtg_drawable.h"
 
 #include <boardinfo.h>
 #include <cybergraphx/cybergraphics.h>
@@ -9,6 +10,7 @@
 #include <proto/graphics.h>
 #include <proto/intuition.h>
 #include <proto/Picasso96.h>
+#include <proto/rtg3d.h>
 #include <string.h>
 
 extern void dl_FreeAll(void);
@@ -61,12 +63,15 @@ static struct NvidiaContext* createContext(struct WindowDrawable* draw, struct W
     GLDepthRange(gl, 0.0, 1.0);
     GLViewport(gl, 0, 0, target->width, target->height);
     GLScissor(gl, 0, 0, target->width, target->height);
+    if (window && gl->RequestedBuffers >= 2) {
+        prepareDrawableQueue(draw);
+    }
     return nv;
 }
 
 void* MGLCreateContextFromWindow(struct Window* window)
 {
-    return createContext(openWindowDrawable(SysBase, window), window);
+    return createContext(openWindowDrawable(SysBase, window, FALSE), window);
 }
 
 void* MGLCreateContextFromBitMap(struct BitMap* bitmap)
@@ -90,11 +95,19 @@ static struct NvidiaContext* openMode(ULONG mode, int width, int height)
     if (!screen) {
         return NULL;
     }
+    if (!windowed && (ULONG)GetVPModeID(&screen->ViewPort) != mode) {
+        CloseScreen(screen);
+        return NULL;
+    }
+
     struct Window* window = OpenWindowTags(NULL, WA_CustomScreen, screen, WA_InnerWidth, width,
         WA_InnerHeight, height, WA_Title, windowed ? (ULONG)"MiniGL" : 0, WA_DragBar, windowed, WA_DepthGadget, windowed,
         WA_CloseGadget, windowed, WA_Borderless, !windowed, WA_Backdrop, !windowed, WA_Activate, TRUE,
         WA_RMBTrap, TRUE, WA_ReportMouse, TRUE, TAG_END);
-    struct NvidiaContext* nv = MGLCreateContextFromWindow(window);
+    /* Only a private fullscreen window may present directly to its screen. */
+    BOOL fullscreen = !windowed && window && !window->LeftEdge && !window->TopEdge &&
+        window->Width == screen->Width && window->Height == screen->Height;
+    struct NvidiaContext* nv = createContext(openWindowDrawable(SysBase, window, fullscreen), window);
     if (nv) {
         nv->owned_window = window;
         if (!windowed) {
@@ -111,18 +124,43 @@ static struct NvidiaContext* openMode(ULONG mode, int width, int height)
     return nv;
 }
 
-static BOOL supportedMode(ULONG id)
+static BOOL supportedFormat(ULONG id)
 {
     if (!p96GetModeIDAttr(id, P96IDA_ISP96)) {
         return FALSE;
     }
     RGBFTYPE format = p96GetModeIDAttr(id, P96IDA_RGBFORMAT);
-    if (format != RGBFB_R5G6B5PC && format != RGBFB_B8G8R8A8) {
+    return format == RGBFB_R5G6B5PC || format == RGBFB_B8G8R8A8;
+}
+
+static struct Library* openModeRegistry(void)
+{
+    struct Library* registry = OpenLibrary("rtg3d.library", RTG3D_ABI_VERSION);
+    if (registry && (registry->lib_NegSize < 54 ||
+        (registry->lib_Version == 1 && registry->lib_Revision < 1))) {
+        CloseLibrary(registry);
+        return NULL;
+    }
+    return registry;
+}
+
+static BOOL supportedMode(struct Library* RTG3DBase, ULONG id)
+{
+    if (!supportedFormat(id)) {
         return FALSE;
     }
 
-    /* P96 mode IDs are assigned at monitor startup. Read the owning board
-     * name from P96; window creation independently verifies its VRAM owner. */
+    if (RTG3DBase) {
+        LONG status = RTG3DQueryMode(id);
+        if (status == RTG3D_OK) {
+            return TRUE;
+        }
+        if (status != RTG3D_NO_PROVIDER) {
+            return FALSE;
+        }
+    }
+
+    /* Legacy direct drivers predate the RTG3D registry. */
     const char* name = (const char*)p96GetModeIDAttr(id, P96IDA_BOARDNAME);
     return name && (strcmp(name, "8600 GT") == 0 || strcmp(name, "GTX 960") == 0);
 }
@@ -137,9 +175,10 @@ GLint mglGetSupportedScreenModes(MGLScreenModeCallback callback)
         P96MA_FormatsAllowed, RGBFF_R5G6B5PC | RGBFF_B8G8R8A8, TAG_END);
     ULONG result = MGL_SM_BESTMODE;
     if (list) {
+        struct Library* registry = openModeRegistry();
         for (struct Node* node = list->lh_Head; node->ln_Succ; node = node->ln_Succ) {
             struct P96Mode* mode = (struct P96Mode*)node;
-            if (supportedMode(mode->DisplayID)) {
+            if (supportedMode(registry, mode->DisplayID)) {
                 MGLScreenMode info = { .id = mode->DisplayID, .width = mode->Width, .height = mode->Height,
                     .bit_depth = mode->Depth };
                 strncpy(info.mode_name, mode->Description, sizeof(info.mode_name) - 1);
@@ -148,6 +187,9 @@ GLint mglGetSupportedScreenModes(MGLScreenModeCallback callback)
                     break;
                 }
             }
+        }
+        if (registry) {
+            CloseLibrary(registry);
         }
         p96FreeModeList(list);
     }
@@ -164,9 +206,10 @@ void* MGLCreateContext(int x, int y, int width, int height)
         ULONG best = ~0UL;
         id = MGL_SM_BESTMODE;
         if (list) {
+            struct Library* registry = openModeRegistry();
             for (struct Node* node = list->lh_Head; node->ln_Succ; node = node->ln_Succ) {
                 struct P96Mode* mode = (struct P96Mode*)node;
-                if (mode->Width < width || mode->Height < height || !supportedMode(mode->DisplayID)) {
+                if (mode->Width < width || mode->Height < height || !supportedMode(registry, mode->DisplayID)) {
                     continue;
                 }
                 ULONG size = (ULONG)mode->Width * mode->Height;
@@ -174,6 +217,9 @@ void* MGLCreateContext(int x, int y, int width, int height)
                     id = mode->DisplayID;
                     best = size;
                 }
+            }
+            if (registry) {
+                CloseLibrary(registry);
             }
             p96FreeModeList(list);
         }
@@ -204,7 +250,7 @@ void* MGLCreateContextFromID(GLint id, GLint* width, GLint* height)
     }
 
     *width = *height = 0;
-    if (!supportedMode(id)) {
+    if (!supportedFormat(id)) {
         return NULL;
     }
     int w = p96GetModeIDAttr(id, P96IDA_WIDTH), h = p96GetModeIDAttr(id, P96IDA_HEIGHT);
@@ -355,7 +401,7 @@ void MGLSwitchDisplay(GLcontext gl)
     if (gl->DoSync && nv->owned_screen) {
         WaitTOF();
     }
-    if (!resolveContext(nv) || !presentWindowDrawable(nv->drawable)) {
+    if ((!drawableProvider(nv->drawable) && !resolveContext(nv)) || !presentWindowDrawable(nv->drawable)) {
         GLFlagError(gl, 1, GL_INVALID_OPERATION);
     }
 }
@@ -363,10 +409,28 @@ void MGLSwitchDisplay(GLcontext gl)
 GLboolean MGLReadbackBegin(GLcontext gl, UBYTE** pixels, ULONG* pitch, APTR* scratch)
 {
     struct NvidiaContext* nv = (struct NvidiaContext*)gl;
-    struct RenderInfo* surface = resolveContext(nv) ? lockDrawSurface(nv->drawable) : NULL;
     *pixels = NULL;
     *pitch = 0;
     *scratch = NULL;
+
+    struct RTGDrawable* provider = drawableProvider(nv->drawable);
+    if (provider) {
+        if (!submitPendingTriangles(nv)) {
+            GLFlagError(gl, 1, GL_INVALID_OPERATION);
+            return GL_FALSE;
+        }
+
+        LONG rc = readRTGDrawable(provider, pixels, pitch);
+        if (rc != RTG3D_OK) {
+            GLFlagError(gl, 1, rc == RTG3D_NO_MEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
+            return GL_FALSE;
+        }
+
+        *scratch = *pixels;
+        return GL_TRUE;
+    }
+
+    struct RenderInfo* surface = resolveContext(nv) ? lockDrawSurface(nv->drawable) : NULL;
     if (!surface) {
         return GL_FALSE;
     }

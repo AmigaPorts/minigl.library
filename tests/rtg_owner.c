@@ -1,0 +1,426 @@
+#include <intuition/intuitionbase.h>
+/* SPDX-License-Identifier: MPL-2.0 */
+#include <graphics/displayinfo.h>
+#include <proto/exec.h>
+#include <proto/graphics.h>
+#include <proto/intuition.h>
+#include <proto/Picasso96.h>
+#include <proto/rtg3d.h>
+#include <proto/minigl.h>
+#include <stdio.h>
+#include <string.h>
+
+struct Library *P96Base, *RTG3DBase;
+struct IntuitionBase *IntuitionBase;
+struct GfxBase *GfxBase;
+static unsigned errors, checks, opened, closed, uploaded, clears, draws, programs, deleted, presents, freed;
+static ULONG fence, waited;
+static struct BitMap* front;
+static APTR owner;
+static BOOL fullscreenTest, automatic;
+static ULONG explicitMode;
+static struct BitMap *fullscreenFront;
+static struct Screen *fullscreenScreen;
+static ULONG width, height;
+
+#define CHECK(x) do { ++checks; if (!(x)) { ++errors; printf("failure line %u: %s\n", __LINE__, #x); } } while (0)
+static LONG begin(APTR b, const struct RTG3DOpenInfo* i, APTR* c)
+{
+    if (fullscreenTest) {
+        if (automatic) {
+            CHECK(p96GetModeIDAttr(i->modeID, P96IDA_WIDTH) == 640);
+            CHECK(p96GetModeIDAttr(i->modeID, P96IDA_HEIGHT) == 480);
+            CHECK(p96GetModeIDAttr(i->modeID, P96IDA_RGBFORMAT) == p96GetModeIDAttr(explicitMode, P96IDA_RGBFORMAT));
+        } else {
+            CHECK(i->modeID == explicitMode);
+        }
+        CHECK(b == owner);
+        CHECK(i->bitmap != front);
+        CHECK(p96GetBitMapAttr(i->bitmap,P96BMA_BOARDMEMBASE) == (ULONG)owner);
+        fullscreenFront = i->bitmap;
+    } else {
+        CHECK(i->bitmap == front && b == owner);
+    }
+    width=i->drawableWidth;
+    height=i->drawableHeight;
+    *c=b;
+    ++opened;
+    return RTG3D_OK;
+}
+static void end(APTR c) { CHECK(c==owner); ++closed; }
+static BOOL depthCap = TRUE;
+struct Resource {
+    ULONG kind, width, levels, last, color[2], positionUploads, coordUploads;
+    BOOL live;
+};
+static struct Resource resources[48];
+static ULONG serial, firstImage, secondImage, changedImage, images, imageUploads, uniformsSeen;
+static ULONG depthDraws, blendDraws;
+static LONG caps(APTR c,struct RTG3DCaps* x)
+{
+    x->maxVertexAttributes=16; x->maxColorAttachments=1; x->maxTextureUnits=2;
+    x->features = RTG3D_CAP_DRAWABLE_READBACK | (depthCap ? RTG3D_CAP_DEPTH_STENCIL : 0);
+    return 0;
+}
+static LONG alloc(APTR c,const struct RTG3DResourceInfo* x,RTG3DHandle* h)
+{
+    *h=++serial;
+    CHECK(serial<48);
+    resources[*h]=(struct Resource){.kind=x->kind,.width=x->width,.levels=x->levels,.live=TRUE};
+    if(x->kind==RTG3D_IMAGE) {
+        ++images;
+        CHECK(x->format==0x8058 && (x->levels==1 || x->levels==2));
+    } else {
+        CHECK(x->kind==RTG3D_BUFFER && x->byteSize==108);
+    }
+    return 0;
+}
+static void drop(APTR c,RTG3DHandle h)
+{
+    struct Resource* r=&resources[h];
+    CHECK(r->live && (!r->last || waited>=r->last));
+    r->live=FALSE;
+    ++freed;
+}
+static LONG upload(APTR c,const struct RTG3DTransfer* x)
+{
+    struct Resource* r=&resources[x->resource];
+    CHECK(r->live);
+    if(r->kind==RTG3D_IMAGE) {
+        CHECK(x->level<r->levels && x->byteCount==(x->height-1)*x->rowBytes + x->width*4);
+        memcpy(&r->color[x->level],x->data,4);
+        ++imageUploads;
+    } else if(!x->offset) {
+        CHECK(x->byteCount==60);
+        ++r->positionUploads;
+        const ULONG colors[]={0xff0000ff,0xff00ff00,0xffff0000};
+        for (unsigned i=0;i<3;i++) {
+            const ULONG* words=x->data;
+            CHECK(words[i*5+4]==colors[i] && words[i*5+3]==0x3f800000);
+        }
+        ++uploaded;
+    } else {
+        CHECK(x->offset==60 && x->byteCount==48);
+        ++r->coordUploads;
+        const float* uv=x->data;
+        CHECK(uv[0]==0.25f && uv[1]==0.5f);
+        if (draws%3!=2) { CHECK(uv[2]==0.75f && uv[3]==1.0f); }
+    }
+    return 0;
+}
+static unsigned readbacks;
+static LONG readDrawable(APTR c, const struct RTG3DTransfer* transfer)
+{
+    CHECK(c == owner && transfer->resource == RTG3D_DEFAULT_DRAWABLE);
+    CHECK(transfer->size == sizeof(*transfer) && !transfer->offset && !transfer->level);
+    CHECK(!transfer->x && !transfer->y && transfer->width == width && transfer->height == height);
+    CHECK(transfer->rowBytes == width * 4 && transfer->byteCount == width * 4 * height);
+    ++readbacks;
+
+    memset(transfer->data, 0, transfer->byteCount);
+    ULONG* texels = transfer->data;
+    texels[1] = 0x2497bc48UL;
+    texels[(height - 1) * width + 1] = 0xf173359aUL;
+    return RTG3D_OK;
+}
+static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
+{
+    CHECK(p->sourceCount==2 && p->glslVersion==300);
+    CHECK(strstr(p->sources[0].source,"gl_Position = position")!=NULL);
+    BOOL two=strstr(p->sources[1].source,"secondImage")!=NULL;
+    CHECK(strstr(p->sources[1].source,"texture(firstImage")!=NULL);
+    const char* names[] = {"SYS:fixed.vert", two?"SYS:two.frag":"SYS:fixed.frag"};
+    for (unsigned i=0;i<2;++i) {
+        FILE* file=fopen(names[i], "wb");
+        CHECK(file && fwrite(p->sources[i].source,1,p->sources[i].length,file)==p->sources[i].length);
+        if (file) fclose(file);
+    }
+    ++programs; *h=two ? 42:43; return 0;
+}
+static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h==42 || h==43);++deleted; }
+static LONG reflect(APTR c,RTG3DHandle h,ULONG f,ULONG i,char* n,ULONG l,struct RTG3DReflection* r)
+{
+    if(f!=RTG3D_UNIFORM || i >= (h==42 ? 2 : 1)) return RTG3D_INVALID;
+    BOOL second=h==42 && !i;
+    strcpy(n,second?"secondImage":"firstImage");
+    r->type=0x8b5e; r->elements=1; r->location=second?11:7;
+    return RTG3D_OK;
+}
+static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
+{
+    CHECK(n==1 && c==owner);
+    if(p->kind==RTG3D_CLEAR) {
+        const struct RTG3DClear* k=&p->data.clear;
+        CHECK(k->mask==(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT) && k->colorWriteMask==15 && !k->target);
+        CHECK(k->rect.width==width && k->rect.height==height && k->color[2]==1.f && k->depth==0.5f);
+        ++clears;
+    } else {
+        const struct RTG3DDraw* d=&p->data.draw;
+        unsigned pass=draws%3,units=pass==2?1:2;
+        CHECK(p->kind==RTG3D_DRAW && d->program==(units==2?42:43) && !d->target);
+        CHECK(d->count==3 && d->instanceCount==1 && d->primitive==GL_TRIANGLES);
+        CHECK(d->raster->viewport.width==width && d->raster->viewport.height==height);
+        CHECK((d->raster->flags&RTG3D_RASTER_DEPTH_TEST) && d->raster->depthCompare==GL_LEQUAL);
+        CHECK(!!(d->raster->flags&RTG3D_RASTER_DEPTH_WRITE)==(pass!=2));
+        CHECK(d->raster->depthNear==0.25f && d->raster->depthFar==0.75f);
+        CHECK(d->raster->colorWriteMask==(pass==2?5:15));
+        ++depthDraws;
+        CHECK((d->raster->flags&RTG3D_RASTER_BLEND) && d->raster->blendSrcRGB==GL_SRC_ALPHA &&
+            d->raster->blendDestRGB==GL_ONE_MINUS_SRC_ALPHA && d->raster->blendSrcAlpha==GL_ONE &&
+            d->raster->blendDestAlpha==GL_ZERO && d->raster->blendEquationRGB==0x8006);
+        ++blendDraws;
+        const struct RTG3DBindings* bind=d->bindings;
+        CHECK(bind->textureCount==units && bind->uniformCount==units);
+        for(unsigned i=0;i<units;++i) {
+            const struct RTG3DTextureBinding* t=&bind->textures[i];
+            const struct RTG3DUniform* u=&bind->uniforms[i];
+            struct Resource* r=&resources[t->image];
+            CHECK(t->unit==i && r->live && r->kind==RTG3D_IMAGE);
+            CHECK(u->location==(i?11:7) && u->byteCount==4 && *(ULONG*)u->values==i);
+            ++uniformsSeen;
+            if(!i) {
+                CHECK(t->minFilter==GL_LINEAR_MIPMAP_LINEAR && r->levels==2 && r->color[1]==0xffffffff);
+                CHECK(r->color[0]==(pass==2?0x00ff00ff:0xff0000ff));
+                if(pass==0) firstImage=t->image;
+                if(pass==1) CHECK(t->image==firstImage);
+                if(pass==2) { changedImage=t->image; CHECK(changedImage!=firstImage && resources[firstImage].live && resources[secondImage].live); }
+            } else {
+                CHECK(t->minFilter==GL_NEAREST && r->color[0]==0x0000ffff);
+                if(!pass) secondImage=t->image;
+                else CHECK(secondImage==t->image);
+            }
+            r->last=fence+1;
+        }
+        struct Resource* verts=&resources[bind->attribs[0].buffer];
+        CHECK(verts->positionUploads==1 && verts->coordUploads==1 && bind->attribs[2].offset==60 && bind->attribs[2].stride==16);
+        verts->last=fence+1;
+        ++draws;
+    }
+    *f=++fence;return 0;
+}
+static LONG wait(APTR c,RTG3DFence f) { CHECK(f && f<=fence); if(f>waited) waited=f;return 0; }
+static LONG present(APTR c,const struct RTG3DPresentInfo* p, RTG3DFence* f)
+{
+    CHECK(waited<fence);
+    CHECK(p->after==fence && p->sourceRect.width==width && p->sourceRect.height==height);
+    CHECK(p96GetBitMapAttr(p->bitmap,P96BMA_BOARDMEMBASE)==(ULONG)owner);
+    if (fullscreenTest) {
+        CHECK(p->bitmap == fullscreenFront);
+    } else {
+        CHECK(presents ? p->bitmap!=front : p->bitmap==front);
+    }
+    ++presents;*f=++fence;return 0;
+}
+static const struct RTG3DOperations ops={sizeof(ops),1,begin,end,caps,alloc,drop,upload,readDrawable,
+    program,deleteProgram,reflect,submit,wait,wait,present};
+
+static void triangle(void)
+{
+    glBegin(GL_TRIANGLES);
+    glMultiTexCoord2fARB(GL_TEXTURE0_ARB,0.25f,0.5f);
+    glMultiTexCoord2fARB(GL_TEXTURE1_ARB,0.75f,1.0f);
+    glColor4ub(255,0,0,255);glVertex2f(-1,-1);
+    glColor4ub(0,255,0,255);glVertex2f(1,-1);
+    glColor4ub(0,0,255,255);glVertex2f(0,1);
+    glEnd();
+}
+static void frame(void)
+{
+    CHECK(!strcmp((const char*)glGetString(GL_RENDERER),"Picasso96 RTG3D"));
+    glViewport(0,0,width,height);
+    glDisable(GL_CULL_FACE);
+    glClearColor(0,0,1,1);
+    glClearDepth(0.5);
+    glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    GLuint names[2];
+    glGenTextures(2,names);
+    GLubyte red[16]={255,0,0,255};
+    ULONG white=0xffffffff,blue=0x0000ffff,green=0x00ff00ff;
+    for(unsigned i=0;i<2;i++) {
+        glActiveTextureARB(GL_TEXTURE0_ARB+i);
+        glBindTexture(GL_TEXTURE_2D,names[i]);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,i?GL_NEAREST:GL_LINEAR_MIPMAP_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,i?1:2,i?1:2,0,GL_RGBA,GL_UNSIGNED_BYTE,i?(void*)&blue:red);
+        if(!i) glTexImage2D(GL_TEXTURE_2D,1,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,&white);
+        glEnable(GL_TEXTURE_2D);
+    }
+    glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthRange(0.25,0.75);
+    glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ZERO);
+    triangle();
+    triangle();
+    glDeleteTextures(1,&names[1]); glDisable(GL_TEXTURE_2D);
+    glActiveTextureARB(GL_TEXTURE0_ARB);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&green);
+    glDepthMask(GL_FALSE); glColorMask(GL_TRUE,GL_FALSE,GL_TRUE,GL_FALSE);
+    triangle();
+    glDeleteTextures(1,names);
+    CHECK(resources[firstImage].live && resources[secondImage].live && resources[changedImage].live);
+
+    ULONG bottom = 0, top = 0;
+    unsigned priorReadbacks = readbacks, priorPresents = presents;
+    glReadPixels(1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &bottom);
+    glReadPixels(1, height - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &top);
+    CHECK(readbacks == priorReadbacks + 2 && presents == priorPresents);
+    CHECK(bottom == 0x2497bc48UL && top == 0xf173359aUL);
+    CHECK(glGetError() == GL_NO_ERROR);
+
+    mglSwitchDisplay();
+    CHECK(glGetError()==GL_NO_ERROR);
+    mglDeleteContext();
+}
+
+static ULONG wantedMode;
+static unsigned listed;
+static BOOL foundMode, stopAtMode;
+
+static GLboolean inspectMode(MGLScreenMode *mode)
+{
+    ++listed;
+    CHECK(p96GetModeIDAttr(mode->id, P96IDA_ISP96));
+    CHECK(p96GetModeIDAttr(mode->id, P96IDA_BOARDNUMBER) == p96GetModeIDAttr(wantedMode, P96IDA_BOARDNUMBER));
+    RGBFTYPE format = p96GetModeIDAttr(mode->id, P96IDA_RGBFORMAT);
+    CHECK(format == RGBFB_R5G6B5PC || format == RGBFB_B8G8R8A8);
+    if ((ULONG)mode->id == wantedMode) {
+        foundMode = TRUE;
+        return stopAtMode;
+    }
+    return GL_FALSE;
+}
+
+static void checkEnumeration(ULONG selected, BOOL expected)
+{
+    unsigned priorOpens = opened, priorCloses = closed;
+    wantedMode = selected;
+    listed = 0;
+    foundMode = FALSE;
+    stopAtMode = FALSE;
+    CHECK((ULONG)mglGetSupportedScreenModes(inspectMode) == MGL_SM_BESTMODE);
+    CHECK(expected ? (listed > 1 && foundMode) : (!listed && !foundMode));
+    printf("Enumerated %u P96 modes, requested %08lx %s, %u provider opens\n",
+        listed, selected, foundMode ? "present" : "absent", opened - priorOpens);
+    stopAtMode = TRUE;
+    CHECK((ULONG)mglGetSupportedScreenModes(inspectMode) == (expected ? selected : MGL_SM_BESTMODE));
+    CHECK(priorOpens == opened && priorCloses == closed);
+}
+
+int main(int argc, char **argv)
+{
+    GfxBase=(APTR)OpenLibrary("graphics.library",39);
+    IntuitionBase=(APTR)OpenLibrary("intuition.library",39);
+    P96Base=OpenLibrary("Picasso96API.library",2);
+    RTG3DBase=OpenLibrary("rtg3d.library",1);
+    if (!GfxBase || !IntuitionBase || !P96Base || !RTG3DBase || !MiniGLOpen()) { puts("missing library");return 20; }
+    RGBFTYPE format = argc == 2 && !strcmp(argv[1], "BGRA32") ? RGBFB_B8G8R8A8 : RGBFB_R5G6B5PC;
+    struct Screen *s=NULL;
+    ULONG mode=INVALID_ID;
+    while ((mode=NextDisplayInfo(mode))!=INVALID_ID) {
+        if(p96GetModeIDAttr(mode,P96IDA_ISP96) && p96GetModeIDAttr(mode,P96IDA_WIDTH)==640 &&
+            p96GetModeIDAttr(mode,P96IDA_RGBFORMAT)==format) {
+            s=OpenScreenTags(NULL,SA_DisplayID,mode,SA_Depth,p96GetModeIDAttr(mode,P96IDA_DEPTH),SA_Quiet,TRUE,TAG_DONE);
+            if(s) break;
+        }
+    }
+    if(!s) {puts("missing 640x480 P96 screen");return 20;}
+    front=s->RastPort.BitMap;
+    owner=(APTR)p96GetBitMapAttr(front,P96BMA_BOARDMEMBASE);
+    struct RTG3DProvider p={sizeof(p),1,(CONST_STRPTR)"graphics.library",owner,owner,&ops,
+        p96GetModeIDAttr(mode,P96IDA_BOARDNUMBER)};
+    BOOL hasQuery = RTG3DBase->lib_NegSize >= 54 &&
+        (RTG3DBase->lib_Version > 1 || RTG3DBase->lib_Revision >= 1);
+    checkEnumeration(mode, FALSE);
+    CHECK(!mglCreateContextFromBitMap(front) && !opened);
+    CHECK(RTG3DRegisterProvider(&p)==0);
+    checkEnumeration(mode, hasQuery);
+    mglChooseNumberOfBuffers(2);
+    if(mglCreateContextFromBitMap(front)) frame(); else CHECK(0);
+    struct Window* w=OpenWindowTags(NULL,WA_CustomScreen,(ULONG)s,WA_InnerWidth,64,WA_InnerHeight,48,
+        WA_Borderless,TRUE,TAG_DONE);
+    CHECK(RTG3DUnregisterProvider(&p)==0);
+    ++p.boardNumber;
+    CHECK(RTG3DRegisterProvider(&p)==0);
+    checkEnumeration(mode, FALSE);
+    CHECK(w && !mglCreateContextFromWindow(w) && opened==1);
+    CHECK(RTG3DUnregisterProvider(&p)==0);
+    --p.boardNumber;
+    CHECK(RTG3DRegisterProvider(&p)==0);
+    if(w && mglCreateContextFromWindow(w)) frame(); else CHECK(0);
+    if(w) CloseWindow(w);
+    CHECK(opened==2 && closed==2 && uploaded==6 && clears==2 && draws==6 &&
+        programs==4 && deleted==4 && presents==2 && freed==12 && images==6 && imageUploads==10 && uniformsSeen==10 && depthDraws==6 && blendDraws==6);
+    depthCap=FALSE;
+    if(mglCreateContextFromBitMap(front)) {
+        glEnable(GL_DEPTH_TEST);
+        triangle();
+        CHECK(glGetError()==GL_INVALID_OPERATION && draws==6);
+        mglDeleteContext();
+    } else CHECK(0);
+    depthCap = TRUE;
+    fullscreenTest = TRUE;
+    explicitMode = mode;
+    GLint actualWidth = -1, actualHeight = -1;
+    unsigned formerPresents = presents, formerOpens = opened, formerCloses = closed;
+    APTR explicitContext = mglCreateContextFromID(mode, &actualWidth, &actualHeight);
+    CHECK(explicitContext && opened == formerOpens + 1);
+    if (explicitContext) {
+        checkEnumeration(mode, hasQuery);
+        struct Window *win = mglGetInputWindowHandle();
+        CHECK(win && win == mglGetWindowHandle());
+        if (win) {
+            fullscreenScreen = win->WScreen;
+            CHECK(fullscreenScreen && GetVPModeID(&fullscreenScreen->ViewPort) == mode);
+            CHECK(fullscreenScreen && fullscreenScreen->RastPort.BitMap == fullscreenFront);
+            CHECK((win->Flags & (WFLG_BORDERLESS | WFLG_BACKDROP)) == (WFLG_BORDERLESS | WFLG_BACKDROP));
+            CHECK(ModifyIDCMP(win, IDCMP_RAWKEY | IDCMP_MOUSEBUTTONS) && win->UserPort);
+            CHECK(win->Width == actualWidth && win->Height == actualHeight);
+        }
+        CHECK(actualWidth == width && actualHeight == height);
+        CHECK(!strcmp((const char *)glGetString(GL_RENDERER), "Picasso96 RTG3D"));
+        glClearColor(0,0,1,1);
+        glClearDepth(0.5);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        mglSwitchDisplay();
+        CHECK(glGetError() == GL_NO_ERROR && presents == formerPresents + 1);
+        mglDeleteContext();
+        CHECK(closed == formerCloses + 1);
+        ULONG key = LockIBase(0);
+        BOOL stillOpen = FALSE;
+        for (struct Screen *scan = IntuitionBase->FirstScreen; scan; scan = scan->NextScreen) {
+            if (scan == fullscreenScreen) stillOpen = TRUE;
+        }
+        UnlockIBase(key);
+        CHECK(!stillOpen);
+    }
+    mglChooseWindowMode(GL_FALSE);
+    mglChoosePixelDepth(p96GetModeIDAttr(mode, P96IDA_DEPTH));
+    automatic = TRUE;
+    actualWidth = 640;
+    actualHeight = 480;
+    APTR best = mglCreateContextFromID(MGL_SM_BESTMODE, &actualWidth, &actualHeight);
+    CHECK((best != NULL) == hasQuery);
+    if (best) {
+        struct Window *win = mglGetInputWindowHandle();
+        CHECK(win && GetVPModeID(&win->WScreen->ViewPort) != INVALID_ID);
+        CHECK(win && win->Width == 640 && win->Height == 480);
+        CHECK(!strcmp((const char *)glGetString(GL_RENDERER), "Picasso96 RTG3D"));
+        mglDeleteContext();
+    }
+    CHECK(opened == formerOpens + 1 + hasQuery && closed == formerCloses + 1 + hasQuery);
+    printf("Automatic fullscreen selection %s on rtg3d.library %u.%u\n",
+        best ? "opened" : "unavailable", RTG3DBase->lib_Version, RTG3DBase->lib_Revision);
+    automatic = FALSE;
+    CHECK(RTG3DUnregisterProvider(&p)==0);
+    checkEnumeration(mode, FALSE);
+    actualWidth = actualHeight = -1;
+    CHECK(!mglCreateContextFromID(mode, &actualWidth, &actualHeight));
+    CHECK(!actualWidth && !actualHeight && opened == formerOpens + 1 + hasQuery);
+    actualWidth = actualHeight = -1;
+    CHECK(!mglCreateContextFromID(0x00008000, &actualWidth, &actualHeight));
+    CHECK(!actualWidth && !actualHeight && opened == formerOpens + 1 + hasQuery);
+    CloseScreen(s);
+    printf("MiniGL V29 RTG3D: %u checks, %u errors, opens %u closes %u, clears %u draws %u presents %u uploads %u\n",
+       checks,errors,opened,closed,clears,draws,presents,uploaded);
+    printf("Image resources %u image-level transfers %u reflected sampler checks %u depth %u blend %u frees %u\n",images,imageUploads,uniformsSeen,depthDraws,blendDraws,freed);
+    MiniGLClose();
+    CloseLibrary(RTG3DBase);CloseLibrary(P96Base);CloseLibrary((APTR)IntuitionBase);CloseLibrary((APTR)GfxBase);
+    return errors?20:0;
+}

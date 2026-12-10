@@ -1,4 +1,6 @@
 /* MiniGL Resident. The Hyperion MiniGL Open Source License applies. */
+#include "fixed_shader.h"
+
 #include <dos/dosextens.h>
 #include <exec/execbase.h>
 #include <exec/libraries.h>
@@ -39,6 +41,7 @@ static BPTR expungeLibrary(struct MiniGLBase* base asm("a6"))
 
     BPTR segment = base->segment;
     Remove(&base->library.lib_Node);
+    freeFixedShaders();
     MiniGL_CloseMathLibrary();
     CloseLibrary((struct Library*)DOSBase);
     FreeMem((UBYTE*)base - base->library.lib_NegSize, base->library.lib_NegSize + base->library.lib_PosSize);
@@ -95,7 +98,7 @@ static struct MiniGLBase* initLibrary(struct MiniGLBase* base asm("d0"), BPTR se
     base->library.lib_Node.ln_Name = (char*)libraryName;
     base->library.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
     base->library.lib_Version = 29;
-    base->library.lib_Revision = 1;
+    base->library.lib_Revision = 2;
     base->library.lib_IdString = (char*)libraryID + 6;
     base->segment = segment;
     return base;

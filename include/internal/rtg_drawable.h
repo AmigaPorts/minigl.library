@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include <rtg3d/driver.h>
+
+struct Window;
+struct RTGDrawable;
+
+struct RTGImage;
+struct RTGBoundImage {
+    struct RTGImage* image;
+    struct RTG3DTextureBinding sampler;
+};
+struct RTGImageLevel {
+    APTR data;
+    ULONG width, height, pitch;
+};
+struct RTGImage* createRTGImage(struct RTGDrawable* owner, const struct RTGImageLevel* levels, unsigned count);
+void releaseRTGImage(struct RTGDrawable* owner, struct RTGImage* image);
+BOOL hasRTGDepth(const struct RTGDrawable* owner);
+LONG openRTGDrawable(struct BitMap* bitmap, ULONG mode, struct Window* window, UWORD width,
+    UWORD height, struct RTGDrawable** result);
+void closeRTGDrawable(struct RTGDrawable* owner);
+BOOL waitRTGDrawable(struct RTGDrawable* owner);
+LONG readRTGDrawable(struct RTGDrawable* owner, UBYTE** pixels, ULONG* pitch);
+BOOL clearRTGDrawable(struct RTGDrawable* owner, const struct RTG3DClear* clear);
+BOOL drawRTGTriangles(struct RTGDrawable* owner, const void* vertices, UWORD count,
+    ULONG stride, ULONG colorOffset, const struct RTG3DRasterState* raster,
+    const void* coordinates, const struct RTGBoundImage* textures, unsigned units);
+BOOL presentRTGDrawable(struct RTGDrawable* owner);
