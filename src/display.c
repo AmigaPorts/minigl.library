@@ -150,19 +150,7 @@ static BOOL supportedMode(struct Library* RTG3DBase, ULONG id)
         return FALSE;
     }
 
-    if (RTG3DBase) {
-        LONG status = RTG3DQueryMode(id);
-        if (status == RTG3D_OK) {
-            return TRUE;
-        }
-        if (status != RTG3D_NO_PROVIDER) {
-            return FALSE;
-        }
-    }
-
-    /* Legacy direct drivers predate the RTG3D registry. */
-    const char* name = (const char*)p96GetModeIDAttr(id, P96IDA_BOARDNAME);
-    return name && (strcmp(name, "8600 GT") == 0 || strcmp(name, "GTX 960") == 0);
+    return RTG3DBase && RTG3DQueryMode(id) == RTG3D_OK;
 }
 
 GLint mglGetSupportedScreenModes(MGLScreenModeCallback callback)

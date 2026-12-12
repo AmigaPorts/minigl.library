@@ -401,37 +401,6 @@ static struct WindowDrawable* openDrawable(struct ExecBase* SysBase, struct Wind
             }
         }
     }
-    drawable->card = OpenLibrary("nvidia.card", 1);
-    if (nvidiaHasDrawingInterface(drawable->card) && drawable->p96 && drawable->layers && drawable->graphics) {
-        struct Library* P96Base = drawable->p96;
-        struct RenderInfo front = {0};
-        LONG lock = p96LockBitMap(bitmap, (UBYTE*)&front, sizeof(front));
-        if (lock) {
-            drawable->board = nvidiaDrawingBoard(drawable->card, &front);
-            drawable->back.RGBFormat = front.RGBFormat;
-            p96UnlockBitMap(bitmap, lock);
-        }
-        if (drawable->board && (front.RGBFormat == RGBFB_R5G6B5PC || front.RGBFormat == RGBFB_B8G8R8A8)) {
-            if (window) {
-                LONG width = window->Width - window->BorderLeft - window->BorderRight;
-                LONG height = window->Height - window->BorderTop - window->BorderBottom;
-                if (width > 0 && height > 0 && resizeWindowDrawable(drawable, width, height)) {
-                    return drawable;
-                }
-            } else {
-                ULONG width = p96GetBitMapAttr(bitmap, P96BMA_WIDTH);
-                ULONG height = p96GetBitMapAttr(bitmap, P96BMA_HEIGHT);
-                if (width && height && width <= 32767 && height <= 32767) {
-                    drawable->bitmap = bitmap;
-                    drawable->target.width = width;
-                    drawable->target.height = height;
-                    drawable->target.surface = &drawable->back;
-                    return drawable;
-                }
-            }
-        }
-    }
-
     closeWindowDrawable(drawable);
     return NULL;
 }
