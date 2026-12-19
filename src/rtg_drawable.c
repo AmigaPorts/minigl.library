@@ -7,6 +7,7 @@
 #include <proto/graphics.h>
 #include <proto/Picasso96.h>
 #include <proto/rtg3d.h>
+#include <rtg3d/window.h>
 #include <string.h>
 
 extern const char fixedVertexSource[];
@@ -32,7 +33,7 @@ struct RTGDrawable {
     struct Library* registry;
     struct RTG3DBinding binding;
     struct BitMap* destination;
-    struct Window* window;
+    struct RTG3DWindow* window;
     UWORD width, height;
     struct FixedProgram programs[3];
     struct RTG3DCaps caps;
@@ -40,22 +41,6 @@ struct RTGDrawable {
     struct UploadSlot slots[3];
     unsigned next;
 };
-
-static APTR bitmapOwner(struct BitMap* bitmap)
-{
-    struct RenderInfo ri;
-    LONG key = p96LockBitMap(bitmap, (UBYTE*)&ri, sizeof(ri));
-    if (!key) {
-        return NULL;
-    }
-
-    APTR owner = NULL;
-    if (p96GetBitMapAttr(bitmap, P96BMA_ISP96) && p96GetBitMapAttr(bitmap, P96BMA_ISONBOARD)) {
-        owner = (APTR)p96GetBitMapAttr(bitmap, P96BMA_BOARDMEMBASE);
-    }
-    p96UnlockBitMap(bitmap, key);
-    return owner;
-}
 
 LONG openRTGDrawable(struct BitMap* bitmap, ULONG mode, struct Window* window, UWORD width,
     UWORD height, struct RTGDrawable** result)
@@ -73,7 +58,6 @@ LONG openRTGDrawable(struct BitMap* bitmap, ULONG mode, struct Window* window, U
     o->registry = RTG3DBase;
     o->width = width;
     o->height = height;
-    o->window = window;
     o->binding.size = sizeof(o->binding);
     o->binding.abiVersion = RTG3D_ABI_VERSION;
     struct RTG3DOpenInfo info = {.size = sizeof(info), .abiVersion = RTG3D_ABI_VERSION,
@@ -94,12 +78,10 @@ LONG openRTGDrawable(struct BitMap* bitmap, ULONG mode, struct Window* window, U
     }
 
     if (window) {
-        APTR owner = bitmapOwner(bitmap);
-        o->destination = AllocBitMap(width, height, GetBitMapAttr(bitmap, BMA_DEPTH),
-            BMF_DISPLAYABLE, bitmap);
-        if (!owner || !o->destination || bitmapOwner(o->destination) != owner) {
+        o->window = rtg3dAllocWindow(window, &o->binding, o->caps.features, width, height);
+        if (!o->window) {
             closeRTGDrawable(o);
-            return RTG3D_UNSUPPORTED;
+            return RTG3D_NO_MEMORY;
         }
     } else {
         o->destination = bitmap;
@@ -178,10 +160,7 @@ void closeRTGDrawable(struct RTGDrawable* o)
         }
     }
     RTG3DClose(&o->binding);
-    if (o->window && o->destination) {
-        WaitBlit();
-        FreeBitMap(o->destination);
-    }
+    rtg3dFreeWindow(o->window);
     FreeVec(o);
     CloseLibrary(RTG3DBase);
 }
@@ -354,31 +333,16 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
 
 BOOL presentRTGDrawable(struct RTGDrawable* o)
 {
+    if (o->window) {
+        return rtg3dPresentWindow(o->window, &o->latest) == RTG3D_OK;
+    }
+
     struct RTG3DPresentInfo info = {.size = sizeof(info), .bitmap = o->destination,
         .sourceRect = {0, 0, o->width, o->height}, .after = o->latest};
     RTG3DFence fence = 0;
-    if (o->window) {
-        WaitBlit();
-    }
     if (o->binding.operations->present(o->binding.context, &info, &fence) != RTG3D_OK || !fence) {
         return FALSE;
     }
     o->latest = fence;
-    if (!waitRTGDrawable(o)) {
-        return FALSE;
-    }
-    if (o->window) {
-        struct RastPort src;
-        InitRastPort(&src);
-        src.BitMap = o->destination;
-        struct Window* w = o->window;
-        BOOL inner = (w->Flags & WFLG_GIMMEZEROZERO) != 0;
-        WORD width = w->Width - w->BorderLeft - w->BorderRight;
-        WORD height = w->Height - w->BorderTop - w->BorderBottom;
-        if (width > 0 && height > 0) {
-            ClipBlit(&src, 0, 0, w->RPort, inner ? 0 : w->BorderLeft, inner ? 0 : w->BorderTop,
-                width < o->width ? width : o->width, height < o->height ? height : o->height, 0xc0);
-        }
-    }
-    return TRUE;
+    return waitRTGDrawable(o);
 }
