@@ -35,6 +35,38 @@ static BOOL privatePixels(GLint width, GLint height, const struct Sample* sample
     return ok;
 }
 
+static const struct Sample offsetSamples[] = {
+    {"positive bias rejected", 20, 20, 255, 0, 0},
+    {"negative bias accepted", 48, 20, 0, 255, 0},
+    {"bias disabled", 76, 20, 255, 0, 0},
+    {"outside geometry", 4, 4, 0, 0, 255}
+};
+
+static void offsetFrame(void)
+{
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glColor4ub(255, 0, 0, 255);
+    rectangle(8, 8, 88, 40, 0.0f);
+
+    /* Equality passes on the left unless the positive bias is applied.
+     * With LESS, only the negative bias can pass in the middle. */
+    glColor4ub(0, 255, 0, 255);
+    glDepthFunc(GL_LEQUAL);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(0.0f, 16.0f);
+    rectangle(8, 8, 32, 40, 0.0f);
+    glDepthFunc(GL_LESS);
+    glPolygonOffset(0.0f, -16.0f);
+    rectangle(32, 8, 64, 40, 0.0f);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    rectangle(64, 8, 88, 40, 0.0f);
+}
+
 static BOOL testMode(ULONG mode)
 {
     if (!p96GetModeIDAttr(mode, P96IDA_ISP96)) {
@@ -95,7 +127,13 @@ static BOOL testMode(ULONG mode)
     BOOL second = frameResult(bitmap, blendedSamples, sizeof(blendedSamples) / sizeof(*blendedSamples));
     printf("Explicit mode textured/depth frame %s, blended frame %s\n",
         first ? "pass" : "FAIL", second ? "pass" : "FAIL");
-    ok = before && first && second;
+
+    offsetFrame();
+    unsigned count = sizeof(offsetSamples) / sizeof(*offsetSamples);
+    before &= privatePixels(width, height, offsetSamples, count);
+    BOOL offset = frameResult(bitmap, offsetSamples, count);
+    printf("Polygon offset frame %s\n", offset ? "pass" : "FAIL");
+    ok = before && first && second && offset;
     if (ok) {
         puts("PASS MiniGL RTG3D private readback before presentation");
     }
