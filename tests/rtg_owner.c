@@ -53,6 +53,8 @@ static BOOL biasCap = TRUE;
 
 static BOOL sphereTest;
 static unsigned sphereDraws;
+static BOOL fogTest;
+static unsigned fogDraws;
 
 static unsigned batchVertices(void)
 {
@@ -163,6 +165,13 @@ static LONG readDrawable(APTR c, const struct RTG3DTransfer* transfer)
 static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
 {
     CHECK(p->sourceCount==2 && p->glslVersion==300);
+    if (fogTest) {
+        const char* fragment = p->sources[1].source;
+        CHECK(strstr(fragment, "gl_FragCoord.w") && strstr(fragment, "result.rgb"));
+        *h = strstr(fragment, "alphaTest") ? 46 : 45;
+        ++programs;
+        return RTG3D_OK;
+    }
     if (sphereTest) {
         CHECK(strstr(p->sources[0].source, "normalMatrix * coordinates.xyz") != NULL);
         CHECK(strstr(p->sources[0].source, "gl_Position = combined * position") != NULL);
@@ -184,9 +193,17 @@ static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
     }
     ++programs; *h=two ? 42:43; return 0;
 }
-static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h==42 || h==43 || h==44);++deleted; }
+static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h>=42 && h<=46);++deleted; }
 static LONG reflect(APTR c,RTG3DHandle h,ULONG f,ULONG i,char* n,ULONG l,struct RTG3DReflection* r)
 {
+    if (fogTest && f == RTG3D_UNIFORM && i < 4) {
+        const char* names[] = {"fogParams", "firstImage", "fogColor", "alphaTest"};
+        strcpy(n, names[i]);
+        r->type = i == 1 ? 0x8b5e : 0x8b52;
+        r->location = 30 + i;
+        r->elements = 1;
+        return RTG3D_OK;
+    }
     if (h == 44 && f == RTG3D_UNIFORM && i < 4) {
         const char* names[] = {"normalMatrix", "firstImage", "modelView", "combined"};
         const ULONG types[] = {0x8b5b, 0x8b5e, 0x8b5c, 0x8b5c};
@@ -220,6 +237,29 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
         CHECK(k->mask==(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT) && k->colorWriteMask==15 && !k->target);
         CHECK(k->rect.width==width && k->rect.height==height && k->color[2]==1.f && k->depth==0.5f);
         ++clears;
+    } else if (fogTest) {
+        const struct RTG3DDraw* d = &p->data.draw;
+        const struct RTG3DBindings* bind = d->bindings;
+        unsigned alpha = fogDraws == 3;
+        CHECK(d->program == 45 + alpha && d->count == 3);
+        CHECK(bind->textureCount == 1 && bind->uniformCount == 3 + alpha);
+        if (bind->uniformCount == 3 + alpha) {
+            const struct RTG3DUniform* u = bind->uniforms;
+            CHECK(u[0].location == 31 && (!alpha || u[1].location == 33));
+            CHECK(u[1 + alpha].location == 32 && u[2 + alpha].location == 30);
+            CHECK(u[1 + alpha].byteCount == 16 && u[2 + alpha].byteCount == 16);
+            const float* color = u[1 + alpha].values;
+            const float* params = u[2 + alpha].values;
+            CHECK(color[0] == 1.0f && color[1] == 0.0f && color[2] == 127.0f / 255.0f);
+            CHECK(color[3] == (fogDraws == 0 || fogDraws == 3));
+            CHECK(params[0] == (fogDraws == 0 ? 1.25f : 0.0f));
+            CHECK(params[1] == (fogDraws == 0 ? -0.25f : 0.0f));
+            CHECK(params[2] == (fogDraws == 1 ? -0.5f * 1.442695041f : 0.0f));
+            CHECK(params[3] == (fogDraws == 2 ? -0.25f * 1.442695041f : 0.0f));
+        }
+        resources[bind->attribs[0].buffer].last = fence + 1;
+        resources[bind->textures[0].image].last = fence + 1;
+        ++fogDraws;
     } else if (sphereTest) {
         const struct RTG3DDraw* d = &p->data.draw;
         const struct RTG3DBindings* bind = d->bindings;
@@ -394,6 +434,41 @@ static void frame(BOOL windowed)
     mglDeleteContext();
 }
 
+static void fogFrame(void)
+{
+    GLuint texture;
+    ULONG white = 0xffffffff;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    glEnable(GL_TEXTURE_2D);
+    glDisable(GL_CULL_FACE);
+
+    GLfloat color[] = {1, 0, 0.5f, 0};
+    glFogfv(GL_FOG_COLOR, color);
+    glFogf(GL_FOG_START, 1);
+    glFogf(GL_FOG_END, 5);
+    glFogf(GL_FOG_MODE, GL_LINEAR);
+    glEnable(GL_FOG);
+    triangle();
+    glFogf(GL_FOG_MODE, GL_EXP);
+    glFogf(GL_FOG_DENSITY, 0.5f);
+    triangle();
+    glFogf(GL_FOG_MODE, GL_EXP2);
+    triangle();
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glFogf(GL_FOG_MODE, GL_LINEAR);
+    glFogf(GL_FOG_END, 1);
+    triangle();
+    glDisable(GL_FOG);
+    mglSwitchDisplay();
+    CHECK(fogDraws == 4 && glGetError() == GL_NO_ERROR);
+    glDeleteTextures(1, &texture);
+    mglDeleteContext();
+}
+
 static void sphereFrame(void)
 {
     GLuint texture;
@@ -538,6 +613,15 @@ int main(int argc, char **argv)
         CHECK(0);
     }
     sphereTest = FALSE;
+    fogTest = TRUE;
+    unsigned formerPrograms = programs, formerDeleted = deleted;
+    if (w && mglCreateContextFromWindow(w)) {
+        fogFrame();
+        CHECK(programs == formerPrograms + 2 && deleted == formerDeleted + 2);
+    } else {
+        CHECK(0);
+    }
+    fogTest = FALSE;
     if (w) {
         CloseWindow(w);
     }

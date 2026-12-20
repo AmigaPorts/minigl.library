@@ -17,6 +17,8 @@ struct RTGFixedState {
     struct RTG3DDepthBiasRaster depth;
     BOOL alphaTest;
     float alpha[4];
+    BOOL fog;
+    float fogColor[4], fogParams[4];
 };
 
 struct RTGImage;

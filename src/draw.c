@@ -297,11 +297,41 @@ static BOOL bindSphereTransform(struct ProviderDraw* draw)
     return TRUE;
 }
 
+/* MiniGL's V3D frontend uses clip W as fog distance. Fold the state into
+ * coefficients once per draw so changing modes shares one shader. */
+static void setFog(GLcontext gl, struct RTGFixedState* state)
+{
+    state->fog = TRUE;
+    state->fogColor[0] = gl->backend.fog_r / 255.0f;
+    state->fogColor[1] = gl->backend.fog_g / 255.0f;
+    state->fogColor[2] = gl->backend.fog_b / 255.0f;
+
+    const float log2e = 1.442695041f;
+    float density = gl->backend.fog_density;
+    switch (gl->backend.fog_mode) {
+        case V3D_FOG_EXP:
+            state->fogParams[2] = -density * log2e;
+            break;
+        case V3D_FOG_EXP2:
+            state->fogParams[3] = -density * density * log2e;
+            break;
+        default: {
+            float end = gl->FogEnd;
+            float range = end - (float)gl->FogStart;
+            float scale = range > -0.0001f && range < 0.0001f ? 0.0f : 1.0f / range;
+            state->fogParams[0] = end * scale;
+            state->fogParams[1] = -scale;
+            state->fogColor[3] = 1.0f;
+            break;
+        }
+    }
+}
+
 static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider, GLenum mode,
     const int* indices, int count, BOOL clipped)
 {
     GLcontext gl = &nv->gl;
-    if (gl->Lighting_State || gl->Fog_State) {
+    if (gl->Lighting_State) {
         return FALSE;
     }
 
@@ -329,6 +359,10 @@ static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider,
         raster->flags |= RTG3D_RASTER_DEPTH_BIAS;
         draw.state.depth.factor = gl->PolygonOffsetFactor;
         draw.state.depth.units = gl->PolygonOffsetUnits;
+    }
+
+    if (gl->Fog_State) {
+        setFog(gl, &draw.state);
     }
 
     if (gl->AlphaTest_State && gl->backend.alpha_func != V3D_ALPHAFUNC_ALWAYS) {

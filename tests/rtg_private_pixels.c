@@ -108,6 +108,39 @@ static void alphaFrame(void)
     rectangle(8, 8, 88, 40, 0.5f);
 }
 
+static const struct Sample fogSamples[] = {
+    {"linear fog", 20, 20, 127, 128, 0},
+    {"exponential fog", 48, 20, 127, 128, 0},
+    {"squared exponential fog", 76, 20, 127, 128, 0},
+    {"outside geometry", 4, 4, 0, 0, 255}
+};
+
+static void fogFrame(void)
+{
+    GLfloat green[] = {0, 1, 0, 0};
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glColor4ub(255, 0, 0, 255);
+    glFogfv(GL_FOG_COLOR, green);
+    glEnable(GL_FOG);
+
+    /* With W = 1, each mode should mix equal parts red and green.
+     * The fog color's zero alpha must leave the incoming alpha intact. */
+    glFogf(GL_FOG_MODE, GL_LINEAR);
+    glFogf(GL_FOG_START, 0);
+    glFogf(GL_FOG_END, 2);
+    rectangle(8, 8, 32, 40, 0.0f);
+    glFogf(GL_FOG_MODE, GL_EXP);
+    glFogf(GL_FOG_DENSITY, 0.69314718f);
+    rectangle(32, 8, 64, 40, 0.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glFogf(GL_FOG_MODE, GL_EXP2);
+    glFogf(GL_FOG_DENSITY, 0.83255461f);
+    rectangle(64, 8, 88, 40, 0.0f);
+    glDisable(GL_FOG);
+    glDisable(GL_BLEND);
+}
+
 static BOOL testMode(ULONG mode)
 {
     if (!p96GetModeIDAttr(mode, P96IDA_ISP96)) {
@@ -180,7 +213,12 @@ static BOOL testMode(ULONG mode)
     before &= privatePixels(width, height, alphaSamples, count);
     BOOL alpha = frameResult(bitmap, alphaSamples, count);
     printf("Alpha test frame %s\n", alpha ? "pass" : "FAIL");
-    ok = before && first && second && offset && alpha;
+    fogFrame();
+    count = sizeof(fogSamples) / sizeof(*fogSamples);
+    before &= privatePixels(width, height, fogSamples, count);
+    BOOL fog = frameResult(bitmap, fogSamples, count);
+    printf("Fog frame %s\n", fog ? "pass" : "FAIL");
+    ok = before && first && second && offset && alpha && fog;
     if (ok) {
         puts("PASS MiniGL RTG3D private readback before presentation");
     }

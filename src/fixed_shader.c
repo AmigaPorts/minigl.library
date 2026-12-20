@@ -77,6 +77,30 @@ const char* const fixedAlphaFragmentSources[] = {
     FRAGMENT(FIRST_IMAGE SECOND_IMAGE, FIRST_COLOR SECOND_COLOR, ALPHA_UNIFORM, ALPHA_TEST)
 };
 
+/* Recover the same interpolated clip W that V3D supplies to its fragment
+ * shader. Fog applies to the final textured RGB, preserving fragment alpha. */
+#define FOG_UNIFORMS "uniform vec4 fogColor;\nuniform vec4 fogParams;\n"
+#define FOG_BLEND \
+    "\n    float distanceW = 1.0 / gl_FragCoord.w;\n" \
+    "    float linear = fogParams.x + fogParams.y * distanceW;\n" \
+    "    float exponential = exp2((fogParams.z + fogParams.w * distanceW) * distanceW);\n" \
+    "    float factor = clamp(mix(exponential, linear, fogColor.w), 0.0, 1.0);\n" \
+    "    result.rgb = mix(fogColor.rgb, result.rgb, factor);\n"
+
+const char* const fixedFogFragmentSources[2][3] = {
+    {
+        FRAGMENT("", "color", FOG_UNIFORMS, FOG_BLEND),
+        FRAGMENT(FIRST_IMAGE, FIRST_COLOR, FOG_UNIFORMS, FOG_BLEND),
+        FRAGMENT(FIRST_IMAGE SECOND_IMAGE, FIRST_COLOR SECOND_COLOR, FOG_UNIFORMS, FOG_BLEND)
+    },
+    {
+        FRAGMENT("", "color", ALPHA_UNIFORM FOG_UNIFORMS, ALPHA_TEST FOG_BLEND),
+        FRAGMENT(FIRST_IMAGE, FIRST_COLOR, ALPHA_UNIFORM FOG_UNIFORMS, ALPHA_TEST FOG_BLEND),
+        FRAGMENT(FIRST_IMAGE SECOND_IMAGE, FIRST_COLOR SECOND_COLOR, ALPHA_UNIFORM FOG_UNIFORMS,
+            ALPHA_TEST FOG_BLEND)
+    }
+};
+
 struct ShaderImage {
     UBYTE* data;
     ULONG size;

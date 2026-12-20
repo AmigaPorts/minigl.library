@@ -14,6 +14,7 @@ extern const char fixedVertexSource[];
 extern const char sphereVertexSource[];
 extern const char* const fixedFragmentSources[];
 extern const char* const fixedAlphaFragmentSources[];
+extern const char* const fixedFogFragmentSources[2][3];
 
 struct RTGImage {
     RTG3DHandle handle;
@@ -24,6 +25,7 @@ struct FixedProgram {
     RTG3DHandle handle;
     LONG samplerLocations[2];
     LONG alphaLocation;
+    LONG fogColorLocation, fogParamsLocation;
     LONG combinedLocation;
     LONG modelViewLocation;
     LONG normalLocation;
@@ -38,6 +40,7 @@ struct UploadSlot {
 
 /* The first three programs use explicit UVs with zero to two textures. */
 enum { SPHERE_PROGRAM = 3, PROGRAM_COUNT };
+enum { ALPHA_VARIANT = 1, FOG_VARIANT = 2, VARIANT_COUNT = 4 };
 
 struct RTGDrawable {
     struct Library* registry;
@@ -45,7 +48,7 @@ struct RTGDrawable {
     struct BitMap* destination;
     struct RTG3DWindow* window;
     UWORD width, height;
-    struct FixedProgram programs[2][PROGRAM_COUNT];
+    struct FixedProgram programs[VARIANT_COUNT][PROGRAM_COUNT];
     struct RTG3DCaps caps;
     RTG3DFence latest;
     struct UploadSlot slots[3];
@@ -176,9 +179,9 @@ void closeRTGDrawable(struct RTGDrawable* o)
             o->binding.operations->destroyResource(o->binding.context, slot->buffer);
         }
     }
-    for (unsigned alpha = 0; alpha < 2; ++alpha) {
+    for (unsigned variant = 0; variant < VARIANT_COUNT; ++variant) {
         for (unsigned i = 0; i < PROGRAM_COUNT; ++i) {
-            RTG3DHandle handle = o->programs[alpha][i].handle;
+            RTG3DHandle handle = o->programs[variant][i].handle;
             if (handle) {
                 o->binding.operations->destroyProgram(o->binding.context, handle);
             }
@@ -272,11 +275,14 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         return FALSE;
     }
 
-    unsigned uniformCount = units + alpha + (sphere ? 3 : 0);
-    struct FixedProgram* program = &o->programs[alpha][sphere ? SPHERE_PROGRAM : units];
+    unsigned fogStart = units + alpha + (sphere ? 3 : 0);
+    unsigned uniformCount = fogStart + (state->fog ? 2 : 0);
+    unsigned variant = (alpha ? ALPHA_VARIANT : 0) | (state->fog ? FOG_VARIANT : 0);
+    struct FixedProgram* program = &o->programs[variant][sphere ? SPHERE_PROGRAM : units];
     if (!program->handle) {
         const char* vertex = sphere ? sphereVertexSource : fixedVertexSource;
-        const char* fragment = alpha ? fixedAlphaFragmentSources[units] : fixedFragmentSources[units];
+        const char* fragment = state->fog ? fixedFogFragmentSources[alpha][units] :
+            alpha ? fixedAlphaFragmentSources[units] : fixedFragmentSources[units];
         const struct RTG3DShaderSource source[] = {
             {RTG3D_VERTEX_SHADER, strlen(vertex), vertex},
             {RTG3D_FRAGMENT_SHADER, strlen(fragment), fragment}};
@@ -292,6 +298,16 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
             if (ops->reflect(ctx, program->handle, RTG3D_UNIFORM, i, name, sizeof(name), &r) != RTG3D_OK ||
                 r.elements != 1 || r.location < 0) {
                 break;
+            }
+            if (state->fog && r.type == 0x8b52 && !strcmp(name, "fogColor")) {
+                program->fogColorLocation = r.location;
+                found |= 1U << fogStart;
+                continue;
+            }
+            if (state->fog && r.type == 0x8b52 && !strcmp(name, "fogParams")) {
+                program->fogParamsLocation = r.location;
+                found |= 1U << (fogStart + 1);
+                continue;
             }
             if (alpha && r.type == 0x8b52 && !strcmp(name, "alphaTest")) {
                 program->alphaLocation = r.location;
@@ -384,7 +400,7 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         {slot->buffer, 2, units ? size : 0, units ? 4 * sizeof(float) : stride, 4, 0x1406}
     };
     struct RTG3DTextureBinding samples[2];
-    struct RTG3DUniform uniforms[5];
+    struct RTG3DUniform uniforms[7];
     ULONG samplerUnits[2] = {0, 1};
     for (unsigned i = 0; i < units; ++i) {
         samples[i] = textures[i].sampler;
@@ -404,6 +420,12 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
             sizeof(sphere->modelView), sphere->modelView};
         uniforms[units + alpha + 2] = (struct RTG3DUniform){program->normalLocation, 1,
             sizeof(sphere->normal), sphere->normal};
+    }
+    if (state->fog) {
+        uniforms[fogStart] = (struct RTG3DUniform){program->fogColorLocation, 1,
+            sizeof(state->fogColor), state->fogColor};
+        uniforms[fogStart + 1] = (struct RTG3DUniform){program->fogParamsLocation, 1,
+            sizeof(state->fogParams), state->fogParams};
     }
     struct RTG3DBindings b = {.size = sizeof(b), .attribCount = 3, .attribs = attrs,
         .textureCount = units, .textures = samples, .uniformCount = uniformCount, .uniforms = uniforms};
