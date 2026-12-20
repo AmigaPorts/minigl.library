@@ -49,6 +49,14 @@ static LONG begin(APTR b, const struct RTG3DOpenInfo* i, APTR* c)
 }
 static void end(APTR c) { CHECK(c==owner); ++closed; }
 static BOOL depthCap = TRUE;
+static BOOL biasCap = TRUE;
+
+static unsigned batchVertices(void)
+{
+    /* Repeat the first triangle in the window. Bitmap draws are synchronous. */
+    return draws == 3 ? 6 : 3;
+}
+
 struct Resource {
     ULONG kind, width, levels, last, color[2], positionUploads, coordUploads;
     BOOL live;
@@ -60,6 +68,9 @@ static LONG caps(APTR c,struct RTG3DCaps* x)
 {
     x->maxVertexAttributes=16; x->maxColorAttachments=1; x->maxTextureUnits=2;
     x->features = RTG3D_CAP_DRAWABLE_READBACK | (depthCap ? RTG3D_CAP_DEPTH_STENCIL : 0);
+    if (biasCap) {
+        x->features |= RTG3D_CAP_DEPTH_BIAS;
+    }
     return 0;
 }
 static LONG alloc(APTR c,const struct RTG3DResourceInfo* x,RTG3DHandle* h)
@@ -71,7 +82,7 @@ static LONG alloc(APTR c,const struct RTG3DResourceInfo* x,RTG3DHandle* h)
         ++images;
         CHECK(x->format==0x8058 && (x->levels==1 || x->levels==2));
     } else {
-        CHECK(x->kind==RTG3D_BUFFER && x->byteSize==108);
+        CHECK(x->kind == RTG3D_BUFFER && x->byteSize == batchVertices() * 36);
     }
     return 0;
 }
@@ -91,16 +102,16 @@ static LONG upload(APTR c,const struct RTG3DTransfer* x)
         memcpy(&r->color[x->level],x->data,4);
         ++imageUploads;
     } else if(!x->offset) {
-        CHECK(x->byteCount==60);
+        CHECK(x->byteCount == batchVertices() * 20);
         ++r->positionUploads;
         const ULONG colors[]={0xff0000ff,0xff00ff00,0xffff0000};
-        for (unsigned i=0;i<3;i++) {
+        for (unsigned i = 0; i < x->byteCount / 20; ++i) {
             const ULONG* words=x->data;
-            CHECK(words[i*5+4]==colors[i] && words[i*5+3]==0x3f800000);
+            CHECK(words[i * 5 + 4] == colors[i % 3] && words[i * 5 + 3] == 0x3f800000);
         }
         ++uploaded;
     } else {
-        CHECK(x->offset==60 && x->byteCount==48);
+        CHECK(x->offset == batchVertices() * 20 && x->byteCount == batchVertices() * 16);
         ++r->coordUploads;
         const float* uv=x->data;
         CHECK(uv[0]==0.25f && uv[1]==0.5f);
@@ -158,12 +169,24 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
         const struct RTG3DDraw* d=&p->data.draw;
         unsigned pass=draws%3,units=pass==2?1:2;
         CHECK(p->kind==RTG3D_DRAW && d->program==(units==2?42:43) && !d->target);
-        CHECK(d->count==3 && d->instanceCount==1 && d->primitive==GL_TRIANGLES);
+        CHECK(d->count == batchVertices() && d->instanceCount == 1 && d->primitive == GL_TRIANGLES);
         CHECK(d->raster->viewport.width==width && d->raster->viewport.height==height);
         CHECK((d->raster->flags&RTG3D_RASTER_DEPTH_TEST) && d->raster->depthCompare==GL_LEQUAL);
         CHECK(!!(d->raster->flags&RTG3D_RASTER_DEPTH_WRITE)==(pass!=2));
         CHECK(d->raster->depthNear==0.25f && d->raster->depthFar==0.75f);
         CHECK(d->raster->colorWriteMask==(pass==2?5:15));
+        if (pass < 2) {
+            CHECK(d->raster->flags & RTG3D_RASTER_DEPTH_BIAS);
+            CHECK(d->raster->size == sizeof(struct RTG3DDepthBiasRaster));
+            if (d->raster->size == sizeof(struct RTG3DDepthBiasRaster)) {
+                const struct RTG3DDepthBiasRaster* state = (const void*)d->raster;
+                CHECK(state->factor == (pass ? -0.5f : 1.25f));
+                CHECK(state->units == (pass ? 3.0f : -2.0f));
+            }
+        } else {
+            CHECK(!(d->raster->flags & RTG3D_RASTER_DEPTH_BIAS));
+            CHECK(d->raster->size == sizeof(*d->raster));
+        }
         ++depthDraws;
         CHECK((d->raster->flags&RTG3D_RASTER_BLEND) && d->raster->blendSrcRGB==GL_SRC_ALPHA &&
             d->raster->blendDestRGB==GL_ONE_MINUS_SRC_ALPHA && d->raster->blendSrcAlpha==GL_ONE &&
@@ -171,7 +194,7 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
         ++blendDraws;
         const struct RTG3DBindings* bind=d->bindings;
         CHECK(bind->textureCount==units && bind->uniformCount==units);
-        for(unsigned i=0;i<units;++i) {
+        for (unsigned i = 0; i < bind->textureCount && i < bind->uniformCount; ++i) {
             const struct RTG3DTextureBinding* t=&bind->textures[i];
             const struct RTG3DUniform* u=&bind->uniforms[i];
             struct Resource* r=&resources[t->image];
@@ -192,7 +215,8 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
             r->last=fence+1;
         }
         struct Resource* verts=&resources[bind->attribs[0].buffer];
-        CHECK(verts->positionUploads==1 && verts->coordUploads==1 && bind->attribs[2].offset==60 && bind->attribs[2].stride==16);
+        CHECK(verts->positionUploads == 1 && verts->coordUploads == 1 &&
+            bind->attribs[2].offset == batchVertices() * 20 && bind->attribs[2].stride == 16);
         verts->last=fence+1;
         ++draws;
     }
@@ -207,7 +231,7 @@ static LONG present(APTR c,const struct RTG3DPresentInfo* p, RTG3DFence* f)
     if (fullscreenTest) {
         CHECK(p->bitmap == fullscreenFront);
     } else {
-        CHECK(presents ? p->bitmap!=front : p->bitmap==front);
+        CHECK(p->bitmap == front);
     }
     ++presents;*f=++fence;return 0;
 }
@@ -224,7 +248,7 @@ static void triangle(void)
     glColor4ub(0,0,255,255);glVertex2f(0,1);
     glEnd();
 }
-static void frame(void)
+static void frame(BOOL windowed)
 {
     CHECK(!strcmp((const char*)glGetString(GL_RENDERER),"Picasso96 RTG3D"));
     glViewport(0,0,width,height);
@@ -246,20 +270,30 @@ static void frame(void)
     }
     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthRange(0.25,0.75);
     glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ZERO);
+
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.25f, -2.0f);
     triangle();
+    if (windowed) {
+        triangle();
+    }
+    glPolygonOffset(-0.5f, 3.0f);
     triangle();
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    CHECK(glGetError() == GL_NO_ERROR);
+
     glDeleteTextures(1,&names[1]); glDisable(GL_TEXTURE_2D);
     glActiveTextureARB(GL_TEXTURE0_ARB);
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&green);
     glDepthMask(GL_FALSE); glColorMask(GL_TRUE,GL_FALSE,GL_TRUE,GL_FALSE);
     triangle();
     glDeleteTextures(1,names);
-    CHECK(resources[firstImage].live && resources[secondImage].live && resources[changedImage].live);
 
     ULONG bottom = 0, top = 0;
     unsigned priorReadbacks = readbacks, priorPresents = presents;
     glReadPixels(1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &bottom);
     glReadPixels(1, height - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &top);
+    CHECK(resources[firstImage].live && resources[secondImage].live && resources[changedImage].live);
     CHECK(readbacks == priorReadbacks + 2 && presents == priorPresents);
     CHECK(bottom == 0x2497bc48UL && top == 0xf173359aUL);
     CHECK(glGetError() == GL_NO_ERROR);
@@ -332,7 +366,7 @@ int main(int argc, char **argv)
     CHECK(RTG3DRegisterProvider(&p)==0);
     checkEnumeration(mode, hasQuery);
     mglChooseNumberOfBuffers(2);
-    if(mglCreateContextFromBitMap(front)) frame(); else CHECK(0);
+    if(mglCreateContextFromBitMap(front)) frame(FALSE); else CHECK(0);
     struct Window* w=OpenWindowTags(NULL,WA_CustomScreen,(ULONG)s,WA_InnerWidth,64,WA_InnerHeight,48,
         WA_Borderless,TRUE,TAG_DONE);
     CHECK(RTG3DUnregisterProvider(&p)==0);
@@ -343,7 +377,7 @@ int main(int argc, char **argv)
     CHECK(RTG3DUnregisterProvider(&p)==0);
     --p.boardNumber;
     CHECK(RTG3DRegisterProvider(&p)==0);
-    if(w && mglCreateContextFromWindow(w)) frame(); else CHECK(0);
+    if(w && mglCreateContextFromWindow(w)) frame(TRUE); else CHECK(0);
     if(w) CloseWindow(w);
     CHECK(opened==2 && closed==2 && uploaded==6 && clears==2 && draws==6 &&
         programs==4 && deleted==4 && presents==2 && freed==12 && images==6 && imageUploads==10 && uniformsSeen==10 && depthDraws==6 && blendDraws==6);
@@ -355,6 +389,18 @@ int main(int argc, char **argv)
         mglDeleteContext();
     } else CHECK(0);
     depthCap = TRUE;
+    biasCap = FALSE;
+    if (mglCreateContextFromBitMap(front)) {
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+        triangle();
+        CHECK(glGetError() == GL_INVALID_OPERATION && draws == 6);
+        mglDeleteContext();
+    } else {
+        CHECK(0);
+    }
+    biasCap = TRUE;
     fullscreenTest = TRUE;
     explicitMode = mode;
     GLint actualWidth = -1, actualHeight = -1;

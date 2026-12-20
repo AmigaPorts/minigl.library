@@ -19,6 +19,7 @@ struct RTGImage* createRTGImage(struct RTGDrawable* owner, const struct RTGImage
 void retainRTGImage(struct RTGImage* image);
 void releaseRTGImage(struct RTGDrawable* owner, struct RTGImage* image);
 BOOL hasRTGDepth(const struct RTGDrawable* owner);
+BOOL hasRTGDepthBias(const struct RTGDrawable* owner);
 LONG openRTGDrawable(struct BitMap* bitmap, ULONG mode, struct Window* window, UWORD width,
     UWORD height, struct RTGDrawable** result);
 void closeRTGDrawable(struct RTGDrawable* owner);

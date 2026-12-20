@@ -101,6 +101,11 @@ BOOL hasRTGDepth(const struct RTGDrawable* o)
     return (o->caps.features & RTG3D_CAP_DEPTH_STENCIL) != 0;
 }
 
+BOOL hasRTGDepthBias(const struct RTGDrawable* o)
+{
+    return (o->caps.features & RTG3D_CAP_DEPTH_BIAS) != 0;
+}
+
 struct RTGImage* createRTGImage(struct RTGDrawable* o, const struct RTGImageLevel* levels, unsigned count)
 {
     const struct RTG3DOperations* ops = o->binding.operations;

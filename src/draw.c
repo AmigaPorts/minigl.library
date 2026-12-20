@@ -120,7 +120,7 @@ BOOL submitPendingTriangles(struct NvidiaContext* nv)
     if (provider) {
         BOOL submitted = drawRTGTriangles(provider, nv->pending_vertices, nv->pending_count,
             nv->pending_indices, nv->pending_index_count, sizeof(*nv->pending_vertices),
-            offsetof(struct G84ClipVertex, rgba), &nv->pending_raster, nv->pending_coordinates,
+            offsetof(struct G84ClipVertex, rgba), &nv->pending_raster.raster, nv->pending_coordinates,
             nv->pending_images, nv->pending_units);
         for (unsigned i = 0; i < nv->pending_units; ++i) {
             releaseRTGImage(provider, nv->pending_images[i].image);
@@ -191,7 +191,7 @@ static BOOL drawBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD c
 struct ProviderDraw {
     struct NvidiaContext* nv;
     struct RTGBoundImage bindings[2];
-    struct RTG3DRasterState raster;
+    struct RTG3DDepthBiasRaster state;
 };
 
 static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
@@ -204,7 +204,7 @@ static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
     unsigned units = nv->texture_units;
     if (nv->pending_count && (count > NVIDIA_TRIANGLE_BATCH_MAX - nv->pending_count ||
         units != nv->pending_units ||
-        memcmp(&nv->pending_raster, &draw->raster, sizeof(draw->raster)) ||
+        memcmp(&nv->pending_raster, &draw->state, sizeof(draw->state)) ||
         memcmp(nv->pending_images, draw->bindings, units * sizeof(*draw->bindings)))) {
         if (!submitPendingTriangles(nv)) {
             return FALSE;
@@ -212,7 +212,7 @@ static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
     }
 
     if (!nv->pending_count) {
-        nv->pending_raster = draw->raster;
+        nv->pending_raster = draw->state;
         nv->pending_units = units;
         for (unsigned i = 0; i < units; ++i) {
             nv->pending_images[i] = draw->bindings[i];
@@ -270,24 +270,43 @@ static BOOL sharedCorners(GLenum mode)
         mode == GL_QUADS || mode == GL_QUAD_STRIP;
 }
 
-static BOOL providerDraw(struct NvidiaContext* nv, GLenum mode, const int* indices, int count, BOOL clipped)
+static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider, GLenum mode,
+    const int* indices, int count, BOOL clipped)
 {
     GLcontext gl = &nv->gl;
-    if (gl->Lighting_State || gl->Fog_State || gl->AlphaTest_State || gl->PolygonOffsetFill_State) {
+    if (gl->Lighting_State || gl->Fog_State || gl->AlphaTest_State) {
         return FALSE;
     }
+
     const struct G84DrawTarget* t = windowDrawTarget(nv->drawable);
-    struct ProviderDraw draw = {.nv = nv, .raster = {.size = sizeof(draw.raster),
+    struct ProviderDraw draw = {.nv = nv};
+    struct RTG3DRasterState* raster = &draw.state.raster;
+    *raster = (struct RTG3DRasterState){
+        .size = sizeof(*raster),
         .flags = RTG3D_RASTER_SCISSOR,
         .viewport = {gl->ViewportBox[0], gl->ViewportBox[1], gl->ViewportBox[2], gl->ViewportBox[3]},
         .scissor = {t->scissor_x, t->height - t->scissor_y - t->scissor_height, t->scissor_width,
             t->scissor_height},
         .depthNear = t->translate[2] - t->scale[2], .depthFar = t->translate[2] + t->scale[2],
         .colorWriteMask = !!gl->ColorMaskR | (!!gl->ColorMaskG << 1) |
-            (!!gl->ColorMaskB << 2) | (!!gl->ColorMaskA << 3)}};
+            (!!gl->ColorMaskB << 2) | (!!gl->ColorMaskA << 3)
+    };
+
+    /* Points and lines may be expanded to triangles, but are never polygon fills. */
+    if (gl->PolygonOffsetFill_State && (mode == GL_TRIANGLES || sharedCorners(mode))) {
+        if (!hasRTGDepthBias(provider)) {
+            return FALSE;
+        }
+
+        raster->size = sizeof(draw.state);
+        raster->flags |= RTG3D_RASTER_DEPTH_BIAS;
+        draw.state.factor = gl->PolygonOffsetFactor;
+        draw.state.units = gl->PolygonOffsetUnits;
+    }
+
     if (gl->DepthTest_State) {
-        draw.raster.flags |= RTG3D_RASTER_DEPTH_TEST | (gl->DepthMask ? RTG3D_RASTER_DEPTH_WRITE : 0);
-        draw.raster.depthCompare = GL_NEVER + gl->backend.zmode;
+        raster->flags |= RTG3D_RASTER_DEPTH_TEST | (gl->DepthMask ? RTG3D_RASTER_DEPTH_WRITE : 0);
+        raster->depthCompare = GL_NEVER + gl->backend.zmode;
     }
     if (gl->Blend_State) {
         static const UWORD equations[] = {0x8006, 0x800a, 0x800b, 0x8007, 0x8008};
@@ -296,13 +315,13 @@ static BOOL providerDraw(struct NvidiaContext* nv, GLenum mode, const int* indic
         if (rgb >= 5 || alpha >= 5) {
             return FALSE;
         }
-        draw.raster.flags |= RTG3D_RASTER_BLEND;
-        draw.raster.blendSrcRGB = gl->CurBlendSrc;
-        draw.raster.blendDestRGB = gl->CurBlendDst;
-        draw.raster.blendSrcAlpha = gl->SrcAlpha;
-        draw.raster.blendDestAlpha = gl->DstAlpha;
-        draw.raster.blendEquationRGB = equations[rgb];
-        draw.raster.blendEquationAlpha = equations[alpha];
+        raster->flags |= RTG3D_RASTER_BLEND;
+        raster->blendSrcRGB = gl->CurBlendSrc;
+        raster->blendDestRGB = gl->CurBlendDst;
+        raster->blendSrcAlpha = gl->SrcAlpha;
+        raster->blendDestAlpha = gl->DstAlpha;
+        raster->blendEquationRGB = equations[rgb];
+        raster->blendEquationAlpha = equations[alpha];
     }
     if (!bindContextTextures(nv) || !bindProviderTextures(nv, draw.bindings)) {
         return FALSE;
@@ -351,8 +370,9 @@ static void draw(GLcontext gl, GLenum mode, const int* indices, int count, BOOL 
     if (!target->scissor_width || !target->scissor_height || gl->DrawBufferMode == GL_NONE) {
         return;
     }
-    if (drawableProvider(nv->drawable)) {
-        if (providerDraw(nv, mode, indices, count, clipped)) {
+    struct RTGDrawable* provider = drawableProvider(nv->drawable);
+    if (provider) {
+        if (providerDraw(nv, provider, mode, indices, count, clipped)) {
             nv->dirty = TRUE;
         } else {
             GLFlagError(gl, 1, GL_INVALID_OPERATION);
