@@ -381,7 +381,8 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
             CHECK(u->location==(i?11:7) && u->byteCount==4 && *(ULONG*)u->values==i);
             ++uniformsSeen;
             if(!i) {
-                CHECK(t->minFilter==GL_LINEAR_MIPMAP_LINEAR && r->levels==2 && r->color[1]==0xffffffff);
+                CHECK(t->minFilter == (pass == 1 ? GL_NEAREST : GL_LINEAR_MIPMAP_LINEAR));
+                CHECK(r->levels == 2 && r->color[1] == 0xffffffff);
                 CHECK(r->color[0]==(pass==2?0x00ff00ff:0xff0000ff));
                 if(pass==0) firstImage=t->image;
                 if(pass==1) CHECK(t->image==firstImage);
@@ -460,8 +461,14 @@ static void frame(BOOL windowed)
     if (windowed) {
         triangle();
     }
+
     glPolygonOffset(-0.5f, 3.0f);
+    glActiveTextureARB(GL_TEXTURE0_ARB);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     triangle();
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glActiveTextureARB(GL_TEXTURE1_ARB);
     glDisable(GL_POLYGON_OFFSET_FILL);
     CHECK(glGetError() == GL_NO_ERROR);
 

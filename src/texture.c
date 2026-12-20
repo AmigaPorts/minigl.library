@@ -19,7 +19,7 @@ struct TextureLevel {
 struct Texture {
     V3DTexture state;
     struct RTGImage* providerImage;
-    unsigned providerLevels;
+    BOOL providerComplete;
     struct TextureLevel levels[13];
 };
 
@@ -1113,6 +1113,48 @@ BOOL bindContextTextures(struct NvidiaContext* nv, BOOL provider)
     return TRUE;
 }
 
+static BOOL prepareProviderImage(struct RTGDrawable* owner, struct Texture* texture, BOOL mip)
+{
+    /* A non-mipmapped sampler reads level zero of the same image. */
+    if (texture->providerImage && (!mip || texture->providerComplete)) {
+        return TRUE;
+    }
+
+    unsigned width = texture->levels[0].width, height = texture->levels[0].height;
+    unsigned count = 0;
+    struct RTGImageLevel levels[13];
+
+    for (;;) {
+        if (count == sizeof(levels) / sizeof(levels[0])) {
+            return FALSE;
+        }
+
+        const struct TextureLevel* level = &texture->levels[count];
+        if (level->width != width || level->height != height || !level->data) {
+            return FALSE;
+        }
+
+        levels[count++] = (struct RTGImageLevel){level->data, width, height, level->pitch};
+        if (!mip || (width == 1 && height == 1)) {
+            break;
+        }
+
+        width = width > 1 ? width / 2 : 1;
+        height = height > 1 ? height / 2 : 1;
+    }
+
+    struct RTGImage* next = createRTGImage(owner, levels, count);
+    if (!next) {
+        return FALSE;
+    }
+
+    releaseRTGImage(owner, texture->providerImage);
+    texture->providerImage = next;
+    texture->providerComplete = width == 1 && height == 1;
+
+    return TRUE;
+}
+
 BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindings)
 {
     struct RTGDrawable* owner = drawableProvider(nv->drawable);
@@ -1125,33 +1167,11 @@ BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindin
             state->min_filter == V3D_TEXFILTER_LINEAR_MIPMAP;
         BOOL linear = state->min_filter == V3D_TEXFILTER_LINEAR ||
             state->min_filter == V3D_TEXFILTER_LINEAR_MIPMAP;
-        unsigned width = texture->levels[0].width, height = texture->levels[0].height;
-        unsigned count = 0;
-        struct RTGImageLevel levels[13];
-        for (;;) {
-            if (count == 13) {
-                return FALSE;
-            }
-            const struct TextureLevel* level = &texture->levels[count];
-            if (level->width != width || level->height != height || !level->data) {
-                return FALSE;
-            }
-            levels[count++] = (struct RTGImageLevel){level->data, width, height, level->pitch};
-            if (!mip || (width == 1 && height == 1)) {
-                break;
-            }
-            width = width > 1 ? width / 2 : 1;
-            height = height > 1 ? height / 2 : 1;
+
+        if (!prepareProviderImage(owner, texture, mip)) {
+            return FALSE;
         }
-        if (!texture->providerImage || texture->providerLevels != count) {
-            struct RTGImage* next = createRTGImage(owner, levels, count);
-            if (!next) {
-                return FALSE;
-            }
-            releaseRTGImage(owner, texture->providerImage);
-            texture->providerImage = next;
-            texture->providerLevels = count;
-        }
+
         bindings[i] = (struct RTGBoundImage){.image = texture->providerImage, .sampler = {
             .minFilter = mip ? 0x2700 + linear + 2 * !state->mip_filter_nearest : GL_NEAREST + linear,
             .magFilter = state->mag_filter == V3D_TEXFILTER_LINEAR ? GL_LINEAR : GL_NEAREST,
