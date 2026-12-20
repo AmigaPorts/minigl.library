@@ -120,7 +120,7 @@ BOOL submitPendingTriangles(struct NvidiaContext* nv)
     if (provider) {
         BOOL submitted = drawRTGTriangles(provider, nv->pending_vertices, nv->pending_count,
             nv->pending_indices, nv->pending_index_count, sizeof(*nv->pending_vertices),
-            offsetof(struct G84ClipVertex, rgba), &nv->pending_raster.raster, nv->pending_coordinates,
+            offsetof(struct G84ClipVertex, rgba), &nv->pending_state_rtg, nv->pending_coordinates,
             nv->pending_images, nv->pending_units);
         for (unsigned i = 0; i < nv->pending_units; ++i) {
             releaseRTGImage(provider, nv->pending_images[i].image);
@@ -191,7 +191,7 @@ static BOOL drawBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD c
 struct ProviderDraw {
     struct NvidiaContext* nv;
     struct RTGBoundImage bindings[2];
-    struct RTG3DDepthBiasRaster state;
+    struct RTGFixedState state;
 };
 
 static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
@@ -204,7 +204,7 @@ static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
     unsigned units = nv->texture_units;
     if (nv->pending_count && (count > NVIDIA_TRIANGLE_BATCH_MAX - nv->pending_count ||
         units != nv->pending_units ||
-        memcmp(&nv->pending_raster, &draw->state, sizeof(draw->state)) ||
+        memcmp(&nv->pending_state_rtg, &draw->state, sizeof(draw->state)) ||
         memcmp(nv->pending_images, draw->bindings, units * sizeof(*draw->bindings)))) {
         if (!submitPendingTriangles(nv)) {
             return FALSE;
@@ -212,7 +212,7 @@ static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
     }
 
     if (!nv->pending_count) {
-        nv->pending_raster = draw->state;
+        nv->pending_state_rtg = draw->state;
         nv->pending_units = units;
         for (unsigned i = 0; i < units; ++i) {
             nv->pending_images[i] = draw->bindings[i];
@@ -274,13 +274,13 @@ static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider,
     const int* indices, int count, BOOL clipped)
 {
     GLcontext gl = &nv->gl;
-    if (gl->Lighting_State || gl->Fog_State || gl->AlphaTest_State) {
+    if (gl->Lighting_State || gl->Fog_State) {
         return FALSE;
     }
 
     const struct G84DrawTarget* t = windowDrawTarget(nv->drawable);
     struct ProviderDraw draw = {.nv = nv};
-    struct RTG3DRasterState* raster = &draw.state.raster;
+    struct RTG3DRasterState* raster = &draw.state.depth.raster;
     *raster = (struct RTG3DRasterState){
         .size = sizeof(*raster),
         .flags = RTG3D_RASTER_SCISSOR,
@@ -298,10 +298,22 @@ static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider,
             return FALSE;
         }
 
-        raster->size = sizeof(draw.state);
+        raster->size = sizeof(draw.state.depth);
         raster->flags |= RTG3D_RASTER_DEPTH_BIAS;
-        draw.state.factor = gl->PolygonOffsetFactor;
-        draw.state.units = gl->PolygonOffsetUnits;
+        draw.state.depth.factor = gl->PolygonOffsetFactor;
+        draw.state.depth.units = gl->PolygonOffsetUnits;
+    }
+
+    if (gl->AlphaTest_State && gl->backend.alpha_func != V3D_ALPHAFUNC_ALWAYS) {
+        /* The comparison code encodes acceptance of less, equal and greater
+         * in bits 0, 1 and 2. Compare the final modulated alpha on the GPU. */
+        const unsigned func = gl->backend.alpha_func;
+        float ref = gl->backend.alpha_ref;
+        draw.state.alphaTest = TRUE;
+        draw.state.alpha[0] = ref < 0.0f ? 0.0f : ref > 1.0f ? 1.0f : ref;
+        draw.state.alpha[1] = (func & 1) ? 1.0f : 0.0f;
+        draw.state.alpha[2] = (func & 2) ? 1.0f : 0.0f;
+        draw.state.alpha[3] = (func & 4) ? 1.0f : 0.0f;
     }
 
     if (gl->DepthTest_State) {

@@ -77,6 +77,7 @@ void initContextState(GLcontext context)
     context->DepthMask = GL_TRUE;
     context->ClearDepth = 1.0;
     context->backend.zmode = V3D_Z_LESS;
+    context->backend.alpha_func = V3D_ALPHAFUNC_ALWAYS;
     context->LockMode = MGL_LOCK_MANUAL;
     context->NoMipMapping = contextOptions.no_mipmaps;
     context->NoFallbackAlpha = contextOptions.no_alpha_fallback;

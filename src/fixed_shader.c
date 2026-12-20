@@ -23,29 +23,35 @@ const char fixedVertexSource[] =
     "    uv = coordinates;\n"
     "}\n";
 
+#define FRAGMENT(inputs, value, uniforms, test) \
+    "#version 300 es\n" \
+    "precision highp float;\n" \
+    "in vec4 color;\n" \
+    inputs uniforms \
+    "out vec4 result;\n" \
+    "void main() { result = " value ";" test " }\n"
+
+#define FIRST_IMAGE "in vec4 uv;\nuniform sampler2D firstImage;\n"
+#define SECOND_IMAGE "uniform sampler2D secondImage;\n"
+#define FIRST_COLOR "color * texture(firstImage, uv.xy)"
+#define SECOND_COLOR " * texture(secondImage, uv.zw)"
+
 const char* const fixedFragmentSources[] = {
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "in vec4 color;\n"
-    "out vec4 result;\n"
-    "void main() { result = color; }\n",
+    FRAGMENT("", "color", "", ""),
+    FRAGMENT(FIRST_IMAGE, FIRST_COLOR, "", ""),
+    FRAGMENT(FIRST_IMAGE SECOND_IMAGE, FIRST_COLOR SECOND_COLOR, "", "")
+};
 
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "in vec4 color;\n"
-    "in vec4 uv;\n"
-    "uniform sampler2D firstImage;\n"
-    "out vec4 result;\n"
-    "void main() { result = color * texture(firstImage, uv.xy); }\n",
+#define ALPHA_UNIFORM "uniform vec4 alphaTest;\n"
+#define ALPHA_TEST \
+    "\n    float pass = result.a < alphaTest.x ? alphaTest.y :\n" \
+    "        (result.a == alphaTest.x ? alphaTest.z : alphaTest.w);\n" \
+    "    if (pass == 0.0) discard;\n"
 
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "in vec4 color;\n"
-    "in vec4 uv;\n"
-    "uniform sampler2D firstImage;\n"
-    "uniform sampler2D secondImage;\n"
-    "out vec4 result;\n"
-    "void main() { result = color * texture(firstImage, uv.xy) * texture(secondImage, uv.zw); }\n"
+const char* const fixedAlphaFragmentSources[] = {
+    FRAGMENT("", "color", ALPHA_UNIFORM, ALPHA_TEST),
+    FRAGMENT(FIRST_IMAGE, FIRST_COLOR, ALPHA_UNIFORM, ALPHA_TEST),
+    FRAGMENT(FIRST_IMAGE SECOND_IMAGE, FIRST_COLOR SECOND_COLOR, ALPHA_UNIFORM, ALPHA_TEST)
 };
 
 struct ShaderImage {

@@ -22,7 +22,7 @@ struct NvidiaContext {
     struct G84RenderState pending_state;
     struct G84ClipVertex pending_vertices[NVIDIA_TRIANGLE_BATCH_MAX];
     struct G84TextureCoordinates pending_coordinates[NVIDIA_TRIANGLE_BATCH_MAX];
-    struct RTG3DDepthBiasRaster pending_raster;
+    struct RTGFixedState pending_state_rtg;
     struct RTGBoundImage pending_images[2];
     UBYTE pending_units;
     UWORD pending_count;

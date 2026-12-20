@@ -67,6 +67,47 @@ static void offsetFrame(void)
     rectangle(64, 8, 88, 40, 0.0f);
 }
 
+static const struct Sample alphaSamples[] = {
+    {"discard leaves depth untouched", 20, 20, 0, 255, 0},
+    {"modulated alpha accepted", 48, 20, 255, 0, 0},
+    {"alpha test disabled", 76, 20, 255, 0, 0},
+    {"outside geometry", 4, 4, 0, 0, 255}
+};
+
+static void alphaFrame(void)
+{
+    const GLubyte whiteHalf[] = {255, 255, 255, 128};
+    GLuint texture;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whiteHalf);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_BLEND);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    /* Each alpha is above 3/8, but the product is only about 1/4. */
+    glColor4ub(255, 0, 0, 128);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.375f);
+    rectangle(8, 8, 32, 40, 0.0f);
+    glAlphaFunc(GL_GREATER, 0.125f);
+    rectangle(32, 8, 64, 40, 0.0f);
+    glAlphaFunc(GL_NEVER, 0.0f);
+    glDisable(GL_ALPHA_TEST);
+    rectangle(64, 8, 88, 40, 0.0f);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &texture);
+
+    glColor4ub(0, 255, 0, 255);
+    rectangle(8, 8, 88, 40, 0.5f);
+}
+
 static BOOL testMode(ULONG mode)
 {
     if (!p96GetModeIDAttr(mode, P96IDA_ISP96)) {
@@ -133,7 +174,13 @@ static BOOL testMode(ULONG mode)
     before &= privatePixels(width, height, offsetSamples, count);
     BOOL offset = frameResult(bitmap, offsetSamples, count);
     printf("Polygon offset frame %s\n", offset ? "pass" : "FAIL");
-    ok = before && first && second && offset;
+
+    alphaFrame();
+    count = sizeof(alphaSamples) / sizeof(*alphaSamples);
+    before &= privatePixels(width, height, alphaSamples, count);
+    BOOL alpha = frameResult(bitmap, alphaSamples, count);
+    printf("Alpha test frame %s\n", alpha ? "pass" : "FAIL");
+    ok = before && first && second && offset && alpha;
     if (ok) {
         puts("PASS MiniGL RTG3D private readback before presentation");
     }

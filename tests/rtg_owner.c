@@ -140,7 +140,9 @@ static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
     CHECK(strstr(p->sources[0].source,"gl_Position = position")!=NULL);
     BOOL two=strstr(p->sources[1].source,"secondImage")!=NULL;
     CHECK(strstr(p->sources[1].source,"texture(firstImage")!=NULL);
-    const char* names[] = {"SYS:fixed.vert", two?"SYS:two.frag":"SYS:fixed.frag"};
+    CHECK((strstr(p->sources[1].source, "discard") != NULL) == !two);
+    CHECK((strstr(p->sources[1].source, "uniform vec4 alphaTest") != NULL) == !two);
+    const char* names[] = {"SYS:fixed.vert", two?"SYS:two.frag":"SYS:alpha.frag"};
     for (unsigned i=0;i<2;++i) {
         FILE* file=fopen(names[i], "wb");
         CHECK(file && fwrite(p->sources[i].source,1,p->sources[i].length,file)==p->sources[i].length);
@@ -151,7 +153,17 @@ static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
 static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h==42 || h==43);++deleted; }
 static LONG reflect(APTR c,RTG3DHandle h,ULONG f,ULONG i,char* n,ULONG l,struct RTG3DReflection* r)
 {
-    if(f!=RTG3D_UNIFORM || i >= (h==42 ? 2 : 1)) return RTG3D_INVALID;
+    if (f != RTG3D_UNIFORM || i >= 2) {
+        return RTG3D_INVALID;
+    }
+    if (h == 43 && !i) {
+        strcpy(n, "alphaTest");
+        r->type = 0x8b52;
+        r->elements = 1;
+        r->location = 13;
+        return RTG3D_OK;
+    }
+
     BOOL second=h==42 && !i;
     strcpy(n,second?"secondImage":"firstImage");
     r->type=0x8b5e; r->elements=1; r->location=second?11:7;
@@ -193,7 +205,15 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
             d->raster->blendDestAlpha==GL_ZERO && d->raster->blendEquationRGB==0x8006);
         ++blendDraws;
         const struct RTG3DBindings* bind=d->bindings;
-        CHECK(bind->textureCount==units && bind->uniformCount==units);
+        CHECK(bind->textureCount == units && bind->uniformCount == 2);
+        if (pass == 2 && bind->uniformCount == 2) {
+            const struct RTG3DUniform* alpha = &bind->uniforms[1];
+            CHECK(alpha->location == 13 && alpha->elements == 1 && alpha->byteCount == 4 * sizeof(float));
+            if (alpha->byteCount == 4 * sizeof(float)) {
+                const float* values = alpha->values;
+                CHECK(values[0] == 0.375f && values[1] == 0.0f && values[2] == 1.0f && values[3] == 1.0f);
+            }
+        }
         for (unsigned i = 0; i < bind->textureCount && i < bind->uniformCount; ++i) {
             const struct RTG3DTextureBinding* t=&bind->textures[i];
             const struct RTG3DUniform* u=&bind->uniforms[i];
@@ -271,6 +291,10 @@ static void frame(BOOL windowed)
     glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDepthRange(0.25,0.75);
     glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ZERO);
 
+    GLint func = 0;
+    glGetIntegerv(GL_ALPHA_TEST_FUNC, &func);
+    CHECK(func == GL_ALWAYS);
+    glEnable(GL_ALPHA_TEST);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(1.25f, -2.0f);
     triangle();
@@ -285,8 +309,10 @@ static void frame(BOOL windowed)
     glDeleteTextures(1,&names[1]); glDisable(GL_TEXTURE_2D);
     glActiveTextureARB(GL_TEXTURE0_ARB);
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&green);
+    glAlphaFunc(GL_GEQUAL, 0.375f);
     glDepthMask(GL_FALSE); glColorMask(GL_TRUE,GL_FALSE,GL_TRUE,GL_FALSE);
     triangle();
+    glDisable(GL_ALPHA_TEST);
     glDeleteTextures(1,names);
 
     ULONG bottom = 0, top = 0;

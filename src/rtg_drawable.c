@@ -12,6 +12,7 @@
 
 extern const char fixedVertexSource[];
 extern const char* const fixedFragmentSources[];
+extern const char* const fixedAlphaFragmentSources[];
 
 struct RTGImage {
     RTG3DHandle handle;
@@ -21,6 +22,7 @@ struct RTGImage {
 struct FixedProgram {
     RTG3DHandle handle;
     LONG samplerLocations[2];
+    LONG alphaLocation;
 };
 
 struct UploadSlot {
@@ -36,7 +38,7 @@ struct RTGDrawable {
     struct BitMap* destination;
     struct RTG3DWindow* window;
     UWORD width, height;
-    struct FixedProgram programs[3];
+    struct FixedProgram programs[2][3];
     struct RTG3DCaps caps;
     RTG3DFence latest;
     struct UploadSlot slots[3];
@@ -167,9 +169,12 @@ void closeRTGDrawable(struct RTGDrawable* o)
             o->binding.operations->destroyResource(o->binding.context, slot->buffer);
         }
     }
-    for (unsigned i = 0; i < 3; ++i) {
-        if (o->programs[i].handle) {
-            o->binding.operations->destroyProgram(o->binding.context, o->programs[i].handle);
+    for (unsigned alpha = 0; alpha < 2; ++alpha) {
+        for (unsigned units = 0; units < 3; ++units) {
+            RTG3DHandle handle = o->programs[alpha][units].handle;
+            if (handle) {
+                o->binding.operations->destroyProgram(o->binding.context, handle);
+            }
         }
     }
     RTG3DClose(&o->binding);
@@ -244,41 +249,51 @@ BOOL clearRTGDrawable(struct RTGDrawable* o, const struct RTG3DClear* clear)
 
 BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
     const UWORD* indices, UWORD indexCount, ULONG stride, ULONG colorOffset,
-    const struct RTG3DRasterState* raster,
+    const struct RTGFixedState* state,
     const void* coordinates, const struct RTGBoundImage* textures, unsigned units)
 {
     const struct RTG3DOperations* ops = o->binding.operations;
     APTR ctx = o->binding.context;
+    const struct RTG3DRasterState* raster = &state->depth.raster;
     if (units > 2 || units > o->caps.maxTextureUnits || (units && !coordinates) ||
         ((raster->flags & RTG3D_RASTER_DEPTH_TEST) && !hasRTGDepth(o))) {
         return FALSE;
     }
-    struct FixedProgram* program = &o->programs[units];
+    unsigned alpha = !!state->alphaTest;
+    unsigned uniformCount = units + alpha;
+    struct FixedProgram* program = &o->programs[alpha][units];
     if (!program->handle) {
+        const char* fragment = alpha ? fixedAlphaFragmentSources[units] : fixedFragmentSources[units];
         const struct RTG3DShaderSource source[] = {
             {RTG3D_VERTEX_SHADER, strlen(fixedVertexSource), fixedVertexSource},
-            {RTG3D_FRAGMENT_SHADER, strlen(fixedFragmentSources[units]), fixedFragmentSources[units]}};
+            {RTG3D_FRAGMENT_SHADER, strlen(fragment), fragment}};
         const struct RTG3DProgramInfo info = {.size = sizeof(info), .sourceCount = 2,
             .sources = source, .glslVersion = 300};
         if (ops->createProgram(ctx, &info, &program->handle) != RTG3D_OK) {
             return FALSE;
         }
         unsigned found = 0;
-        for (unsigned i = 0; i < units; ++i) {
+        for (unsigned i = 0; i < uniformCount; ++i) {
             char name[32] = {0};
             struct RTG3DReflection r = {.size = sizeof(r)};
             if (ops->reflect(ctx, program->handle, RTG3D_UNIFORM, i, name, sizeof(name), &r) != RTG3D_OK ||
-                r.type != 0x8b5e || r.elements != 1 || r.location < 0) {
+                r.elements != 1 || r.location < 0) {
                 break;
             }
+            if (alpha && r.type == 0x8b52 && !strcmp(name, "alphaTest")) {
+                program->alphaLocation = r.location;
+                found |= 1U << units;
+                continue;
+            }
+
             unsigned unit = !strcmp(name, "firstImage") ? 0 : !strcmp(name, "secondImage") ? 1 : 2;
-            if (unit >= units || (found & (1U << unit))) {
+            if (r.type != 0x8b5e || unit >= units || (found & (1U << unit))) {
                 break;
             }
             program->samplerLocations[unit] = r.location;
             found |= 1U << unit;
         }
-        if (found != (1U << units) - 1U) {
+        if (found != (1U << uniformCount) - 1U) {
             ops->destroyProgram(ctx, program->handle);
             program->handle = 0;
             return FALSE;
@@ -340,7 +355,7 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         {slot->buffer, 2, units ? size : 0, units ? 4 * sizeof(float) : stride, 4, 0x1406}
     };
     struct RTG3DTextureBinding samples[2];
-    struct RTG3DUniform uniforms[2];
+    struct RTG3DUniform uniforms[3];
     ULONG samplerUnits[2] = {0, 1};
     for (unsigned i = 0; i < units; ++i) {
         samples[i] = textures[i].sampler;
@@ -348,8 +363,11 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         samples[i].image = textures[i].image->handle;
         uniforms[i] = (struct RTG3DUniform){program->samplerLocations[i], 1, sizeof(ULONG), &samplerUnits[i]};
     }
+    if (alpha) {
+        uniforms[units] = (struct RTG3DUniform){program->alphaLocation, 1, sizeof(state->alpha), state->alpha};
+    }
     struct RTG3DBindings b = {.size = sizeof(b), .attribCount = 3, .attribs = attrs,
-        .textureCount = units, .textures = samples, .uniformCount = units, .uniforms = uniforms};
+        .textureCount = units, .textures = samples, .uniformCount = uniformCount, .uniforms = uniforms};
     struct RTG3DCommand cmd = {.size = sizeof(cmd), .kind = RTG3D_DRAW,
         .data.draw = {.program = program->handle, .bindings = &b, .raster = raster,
             .primitive = 4, .count = indexCount ? indexCount : count, .instanceCount = 1,
