@@ -104,6 +104,44 @@ int main(void)
         return 20;
     }
 
+    MGLNormal normals[2] = { { .z = 1.0f }, { .x = 1.0f } };
+    context.NormalBuffer = normals;
+    context.NormalBufferPointer = 1;
+    context.ShadeModel = GL_SMOOTH;
+    context.TextureGenS_State = context.TextureGenT_State = GL_TRUE;
+    context.TexGenModeS = GL_SPHERE_MAP;
+    context.TexGenModeT = 0x2402;
+    result.batch_coords = coords;
+    for (int i = 0; i < 4; ++i) {
+        vertices[i].v.x = 1.0f;
+        vertices[i].v.y = 0.0f;
+        vertices[i].v.z = 0.0f;
+        vertices[i].v.w = 1.0f;
+        vertices[i].normal = i % 2;
+    }
+    if (!submitGeometry(&context, GL_TRIANGLE_STRIP, NULL, 4, FALSE, batch, 3, capture, &result, coords)
+        || result.count != 6 || result.coords[0].s1 != 0.25f) {
+        return 20;
+    }
+    for (int i = 0; i < 6; ++i) {
+        GLfloat expected = order[i] % 2 ? 0.146447f : 0.853553f;
+        if (__builtin_fabsf(result.coords[i].s0 - expected) > 0.00001f || result.coords[i].t0 != 0.5f) {
+            return 20;
+        }
+    }
+
+    GLMatrixMode(&context, GL_MODELVIEW);
+    GLTranslatef(&context, 0.0f, 2.0f, 0.0f);
+    context.TexGenModeS = GL_OBJECT_LINEAR;
+    context.ObjectPlaneS[0] = 0.25f;
+    context.TexGenModeT = GL_EYE_LINEAR;
+    context.EyePlaneT[1] = 0.5f;
+    result.count = 0;
+    if (!submitGeometry(&context, GL_TRIANGLES, order, 6, FALSE, batch, 3, capture, &result, coords)
+        || result.count != 6 || result.coords[4].s0 != 0.25f || result.coords[4].t0 != 1.0f) {
+        return 20;
+    }
+    puts("Sphere mapping and object and eye linear coordinates passed.");
     puts("MiniGL matrices, homogeneous W, strip winding, indexed triangles and flat quad colors passed.");
     return 0;
 }

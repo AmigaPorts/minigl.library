@@ -2,6 +2,7 @@
 
 #include "geometry.h"
 
+extern void m_BuildInverted(GLcontext context);
 extern void m_CombineMatrices(GLcontext context);
 
 struct TriangleBatch {
@@ -99,6 +100,87 @@ static const MGLVertex* getVertex(const struct TriangleBatch* batch, int index)
     return &batch->context->VertexBuffer[batch->indices ? batch->indices[index] : index];
 }
 
+/* MiniGL also accepts the standard GL token from clients using desktop headers. */
+static BOOL sphereMap(GLenum mode)
+{
+    return mode == GL_SPHERE_MAP || mode == 0x2402;
+}
+
+static GLfloat planeCoordinate(const GLfloat* plane, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
+{
+    return plane[0] * x + plane[1] * y + plane[2] * z + plane[3] * w;
+}
+
+static struct G84TextureCoordinates textureCoordinates(GLcontext context, const MGLVertex* vertex)
+{
+    struct G84TextureCoordinates uv = {vertex->v.u0, vertex->v.v0, vertex->v.u1, vertex->v.v1};
+    GLenum s = context->TextureGenS_State ? context->TexGenModeS : 0;
+    GLenum t = context->TextureGenT_State ? context->TexGenModeT : 0;
+    if (!s && !t) {
+        return uv;
+    }
+
+    GLfloat x = vertex->v.x, y = vertex->v.y, z = vertex->v.z, w = vertex->v.w;
+    if (s == GL_OBJECT_LINEAR) {
+        uv.s0 = planeCoordinate(context->ObjectPlaneS, x, y, z, w);
+    }
+    if (t == GL_OBJECT_LINEAR) {
+        uv.t0 = planeCoordinate(context->ObjectPlaneT, x, y, z, w);
+    }
+
+    BOOL reflectS = sphereMap(s);
+    BOOL reflectT = sphereMap(t);
+    if (!reflectS && !reflectT && s != GL_EYE_LINEAR && t != GL_EYE_LINEAR) {
+        return uv;
+    }
+
+    const GLfloat* m = CurrentMV->v;
+    GLfloat ex = m[OF_11] * x + m[OF_12] * y + m[OF_13] * z + m[OF_14] * w;
+    GLfloat ey = m[OF_21] * x + m[OF_22] * y + m[OF_23] * z + m[OF_24] * w;
+    GLfloat ez = m[OF_31] * x + m[OF_32] * y + m[OF_33] * z + m[OF_34] * w;
+    if (s == GL_EYE_LINEAR || t == GL_EYE_LINEAR) {
+        GLfloat ew = m[OF_41] * x + m[OF_42] * y + m[OF_43] * z + m[OF_44] * w;
+        if (s == GL_EYE_LINEAR) {
+            uv.s0 = planeCoordinate(context->EyePlaneS, ex, ey, ez, ew);
+        }
+        if (t == GL_EYE_LINEAR) {
+            uv.t0 = planeCoordinate(context->EyePlaneT, ex, ey, ez, ew);
+        }
+    }
+
+    if (!reflectS && !reflectT) {
+        return uv;
+    }
+
+    /* Transform normals by the inverse transpose of the modelview rotation.
+     * Keep the eye vector unnormalized until projection onto the sphere. */
+    if (!context->InvRotValid) {
+        m_BuildInverted(context);
+    }
+    const GLfloat* inv = context->InvRot;
+    unsigned normal = vertex->normal;
+    if (!context->NormalBuffer || normal >= context->VertexBufferSize) {
+        return uv;
+    }
+    const MGLNormal* n = &context->NormalBuffer[normal];
+    GLfloat nx = inv[0] * n->x + inv[3] * n->y + inv[6] * n->z;
+    GLfloat ny = inv[1] * n->x + inv[4] * n->y + inv[7] * n->z;
+    GLfloat nz = inv[2] * n->x + inv[5] * n->y + inv[8] * n->z;
+    GLfloat twiceDot = 2.0f * (nx * ex + ny * ey + nz * ez);
+    GLfloat rx = ex - nx * twiceDot;
+    GLfloat ry = ey - ny * twiceDot;
+    GLfloat rz = ez - nz * twiceDot + __builtin_sqrt(ex * ex + ey * ey + ez * ez);
+    GLfloat length = __builtin_sqrt(rx * rx + ry * ry + rz * rz);
+    GLfloat scale = length > 0.0f ? 0.5f / length : 0.0f;
+    if (reflectS) {
+        uv.s0 = 0.5f + rx * scale;
+    }
+    if (reflectT) {
+        uv.t0 = 0.5f + ry * scale;
+    }
+    return uv;
+}
+
 static void transformVertex(const struct TriangleBatch* batch, struct G84ClipVertex* out, const MGLVertex* in)
 {
     if (batch->clip_space) {
@@ -132,7 +214,8 @@ static BOOL flushBatch(struct TriangleBatch* batch, unsigned needed)
     return TRUE;
 }
 
-static BOOL emitQuad(struct TriangleBatch* batch, const struct G84ClipVertex corners[4])
+static BOOL emitQuad(struct TriangleBatch* batch, const struct G84ClipVertex corners[4],
+    const struct G84TextureCoordinates* first, const struct G84TextureCoordinates* last)
 {
     static const UBYTE index[] = { 0, 1, 2, 0, 2, 3 };
     for (unsigned i = 0; i < 6; i += 3) {
@@ -140,7 +223,11 @@ static BOOL emitQuad(struct TriangleBatch* batch, const struct G84ClipVertex cor
             return FALSE;
         }
         for (unsigned j = i; j < i + 3; ++j) {
-            batch->vertices[batch->count++] = corners[index[j]];
+            unsigned corner = index[j];
+            if (batch->coords) {
+                batch->coords[batch->count] = corner == 0 || corner == 3 ? *first : *last;
+            }
+            batch->vertices[batch->count++] = corners[corner];
         }
     }
     return TRUE;
@@ -162,7 +249,11 @@ static BOOL appendPoint(struct TriangleBatch* batch, int index)
     corners[1].x += dx; corners[1].y -= dy;
     corners[2].x += dx; corners[2].y += dy;
     corners[3].x -= dx; corners[3].y += dy;
-    return emitQuad(batch, corners);
+    struct G84TextureCoordinates uv;
+    if (batch->coords) {
+        uv = textureCoordinates(batch->context, vertex);
+    }
+    return emitQuad(batch, corners, &uv, &uv);
 }
 
 static BOOL clipHalfSpace(GLfloat a, GLfloat b, GLfloat* first, GLfloat* last)
@@ -193,6 +284,15 @@ static struct G84ClipVertex interpolate(const struct G84ClipVertex* a, const str
         v.rgba |= (ULONG)(ca + (cb - ca) * t + 0.5f) << shift;
     }
     return v;
+}
+
+static struct G84TextureCoordinates interpolateUV(struct G84TextureCoordinates a,
+    struct G84TextureCoordinates b, GLfloat t)
+{
+    return (struct G84TextureCoordinates){
+        a.s0 + t * (b.s0 - a.s0), a.t0 + t * (b.t0 - a.t0),
+        a.s1 + t * (b.s1 - a.s1), a.t1 + t * (b.t1 - a.t1)
+    };
 }
 
 static BOOL appendLine(struct TriangleBatch* batch, int first, int last)
@@ -234,7 +334,14 @@ static BOOL appendLine(struct TriangleBatch* batch, int first, int last)
         corners[i].x += sign * offset_x * corners[i].w;
         corners[i].y += sign * offset_y * corners[i].w;
     }
-    return emitQuad(batch, corners);
+    struct G84TextureCoordinates startUV, endUV;
+    if (batch->coords) {
+        struct G84TextureCoordinates u = textureCoordinates(batch->context, from);
+        struct G84TextureCoordinates v = textureCoordinates(batch->context, to);
+        startUV = interpolateUV(u, v, begin);
+        endUV = interpolateUV(u, v, end);
+    }
+    return emitQuad(batch, corners, &startUV, &endUV);
 }
 
 /* Keep the cull test inside both triangle loops on 68k. */
@@ -265,7 +372,7 @@ static BOOL appendTriangle(struct TriangleBatch* batch, int a, int b, int c, int
     for (int i = 0; i < 3; ++i) {
         const MGLVertex* in = getVertex(batch, indices[i]);
         if (batch->coords) {
-            batch->coords[batch->count] = (struct G84TextureCoordinates){ in->v.u0, in->v.v0, in->v.u1, in->v.v1 };
+            batch->coords[batch->count] = textureCoordinates(batch->context, in);
         }
         struct G84ClipVertex* out = &batch->vertices[batch->count++];
 
@@ -283,6 +390,7 @@ static BOOL appendIndexedTriangles(struct TriangleBatch* batch, int count)
     struct {
         int index;
         struct G84ClipVertex clip;
+        struct G84TextureCoordinates uv;
     } cache[CACHE_SIZE];
 
     for (unsigned i = 0; i < CACHE_SIZE; ++i) {
@@ -304,12 +412,15 @@ static BOOL appendIndexedTriangles(struct TriangleBatch* batch, int count)
                 cache[slot].index = index;
                 transformVertex(batch, &cache[slot].clip, in);
                 cache[slot].clip.rgba = packColor(&in->color);
+                if (batch->coords) {
+                    cache[slot].uv = textureCoordinates(batch->context, in);
+                }
             }
 
             unsigned dst = batch->count++;
             batch->vertices[dst] = cache[slot].clip;
             if (batch->coords) {
-                batch->coords[dst] = (struct G84TextureCoordinates){ in->v.u0, in->v.v0, in->v.u1, in->v.v1 };
+                batch->coords[dst] = cache[slot].uv;
             }
         }
         cullTriangle(batch);
@@ -320,14 +431,17 @@ static BOOL appendIndexedTriangles(struct TriangleBatch* batch, int count)
 
 struct StripVertex {
     struct G84ClipVertex clip;
-    const MGLVertex* source;
+    struct G84TextureCoordinates uv;
 };
 
 static void prepareStripVertex(struct TriangleBatch* batch, struct StripVertex* vertex, int index, BOOL color)
 {
-    vertex->source = getVertex(batch, index);
-    transformVertex(batch, &vertex->clip, vertex->source);
-    vertex->clip.rgba = color ? packColor(&vertex->source->color) : 0;
+    const MGLVertex* source = getVertex(batch, index);
+    if (batch->coords) {
+        vertex->uv = textureCoordinates(batch->context, source);
+    }
+    transformVertex(batch, &vertex->clip, source);
+    vertex->clip.rgba = color ? packColor(&source->color) : 0;
 }
 
 static BOOL appendStrip(struct TriangleBatch* batch, int count)
@@ -360,11 +474,9 @@ static BOOL appendStrip(struct TriangleBatch* batch, int count)
         }
 
         if (batch->coords) {
-            const MGLVertex* inputs[] = { edge[0]->source, edge[1]->source, next->source };
-            for (unsigned j = 0; j < 3; ++j) {
-                const MGLVertex* v = inputs[j];
-                batch->coords[batch->count + j] = (struct G84TextureCoordinates){ v->v.u0, v->v.v0, v->v.u1, v->v.v1 };
-            }
+            batch->coords[batch->count] = edge[0]->uv;
+            batch->coords[batch->count + 1] = edge[1]->uv;
+            batch->coords[batch->count + 2] = next->uv;
         }
 
         batch->count += 3;

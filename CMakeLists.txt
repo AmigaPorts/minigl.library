@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(minigl.library LANGUAGES C ASM VERSION 29.3)
+project(minigl.library LANGUAGES C ASM VERSION 29.4)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(CPM-init)

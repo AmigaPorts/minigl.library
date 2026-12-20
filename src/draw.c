@@ -116,6 +116,21 @@ BOOL submitPendingTriangles(struct NvidiaContext* nv)
         return TRUE;
     }
 
+    struct RTGDrawable* provider = drawableProvider(nv->drawable);
+    if (provider) {
+        BOOL submitted = drawRTGTriangles(provider, nv->pending_vertices, nv->pending_count,
+            sizeof(*nv->pending_vertices), offsetof(struct G84ClipVertex, rgba), &nv->pending_raster,
+            nv->pending_coordinates, nv->pending_images, nv->pending_units);
+        for (unsigned i = 0; i < nv->pending_units; ++i) {
+            releaseRTGImage(provider, nv->pending_images[i].image);
+        }
+        nv->pending_count = 0;
+        if (!submitted) {
+            GLFlagError(&nv->gl, 1, GL_INVALID_OPERATION);
+        }
+        return submitted;
+    }
+
     struct G84RenderCommand cmd = {
         .operation = NVIDIA_RENDER_DRAW,
         .state = &nv->pending_state,
@@ -190,9 +205,36 @@ static BOOL providerBatch(APTR opaque, const struct G84ClipVertex* vertices, UWO
             nv->batch[i].rgba |= nv->replace_color == 7 ? 0x00ffffffUL : 0xffffffffUL;
         }
     }
-    return drawRTGTriangles(drawableProvider(nv->drawable), vertices, count, sizeof(*vertices),
-        offsetof(struct G84ClipVertex, rgba), &draw->raster, nv->coordinates, draw->bindings,
-        nv->texture_units);
+
+    /* Adjacent primitives can share a draw once the per-vertex transforms
+     * and texture environment have been applied. Hold the sampled images
+     * until submission, even if the application replaces a texture. */
+    unsigned units = nv->texture_units;
+    if (nv->pending_count && (count > NVIDIA_TRIANGLE_BATCH_MAX - nv->pending_count ||
+        units != nv->pending_units ||
+        memcmp(&nv->pending_raster, &draw->raster, sizeof(draw->raster)) ||
+        memcmp(nv->pending_images, draw->bindings, units * sizeof(*draw->bindings)))) {
+        if (!submitPendingTriangles(nv)) {
+            return FALSE;
+        }
+    }
+
+    if (!nv->pending_count) {
+        nv->pending_raster = draw->raster;
+        nv->pending_units = units;
+        for (unsigned i = 0; i < units; ++i) {
+            nv->pending_images[i] = draw->bindings[i];
+            retainRTGImage(draw->bindings[i].image);
+        }
+    }
+
+    memcpy(nv->pending_vertices + nv->pending_count, vertices, count * sizeof(*vertices));
+    if (units) {
+        memcpy(nv->pending_coordinates + nv->pending_count, nv->coordinates, count * sizeof(*nv->coordinates));
+    }
+    nv->pending_count += count;
+
+    return (nv->gl.inputWindow && !nv->linear_locked) || submitPendingTriangles(nv);
 }
 
 static BOOL providerDraw(struct NvidiaContext* nv, GLenum mode, const int* indices, int count, BOOL clipped)
@@ -329,7 +371,7 @@ void GLClear(GLcontext gl, GLbitfield mask)
             clear.mask &= ~GL_COLOR_BUFFER_BIT;
         }
         if (clear.mask && t->scissor_width && t->scissor_height) {
-            if (!clearRTGDrawable(provider, &clear)) {
+            if (!submitPendingTriangles(nv) || !clearRTGDrawable(provider, &clear)) {
                 GLFlagError(gl, 1, GL_INVALID_OPERATION);
             } else if (clear.mask & GL_COLOR_BUFFER_BIT) {
                 nv->dirty = TRUE;

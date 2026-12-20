@@ -3,6 +3,7 @@
 
 #include "drawable.h"
 #include "geometry.h"
+#include "rtg_drawable.h"
 
 struct NvidiaContext {
     struct GLcontext_t gl;
@@ -21,6 +22,9 @@ struct NvidiaContext {
     struct G84RenderState pending_state;
     struct G84ClipVertex pending_vertices[NVIDIA_TRIANGLE_BATCH_MAX];
     struct G84TextureCoordinates pending_coordinates[NVIDIA_TRIANGLE_BATCH_MAX];
+    struct RTG3DRasterState pending_raster;
+    struct RTGBoundImage pending_images[2];
+    UBYTE pending_units;
     UWORD pending_count;
 };
 
@@ -41,7 +45,6 @@ struct ContextOptions {
 extern struct ContextOptions contextOptions;
 void resetContextOptions(void);
 void initContextState(GLcontext context);
-struct RTGBoundImage;
 BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindings);
 BOOL bindContextTextures(struct NvidiaContext* nv);
 BOOL resolveContext(struct NvidiaContext* nv);

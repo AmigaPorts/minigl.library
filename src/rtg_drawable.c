@@ -26,6 +26,7 @@ struct FixedProgram {
 struct UploadSlot {
     struct RTGImage* images[2];
     RTG3DHandle buffer;
+    ULONG capacity;
     RTG3DFence fence;
 };
 
@@ -128,6 +129,11 @@ struct RTGImage* createRTGImage(struct RTGDrawable* o, const struct RTGImageLeve
     return image;
 }
 
+void retainRTGImage(struct RTGImage* image)
+{
+    ++image->references;
+}
+
 void releaseRTGImage(struct RTGDrawable* o, struct RTGImage* image)
 {
     if (image && !--image->references) {
@@ -136,15 +142,13 @@ void releaseRTGImage(struct RTGDrawable* o, struct RTGImage* image)
     }
 }
 
-static void releaseSlot(struct RTGDrawable* o, struct UploadSlot* slot)
+static void releaseSlotImages(struct RTGDrawable* o, struct UploadSlot* slot)
 {
-    if (slot->buffer) {
-        o->binding.operations->destroyResource(o->binding.context, slot->buffer);
-    }
     for (unsigned i = 0; i < 2; ++i) {
         releaseRTGImage(o, slot->images[i]);
+        slot->images[i] = NULL;
     }
-    *slot = (struct UploadSlot){0};
+    slot->fence = 0;
 }
 
 void closeRTGDrawable(struct RTGDrawable* o)
@@ -152,7 +156,11 @@ void closeRTGDrawable(struct RTGDrawable* o)
     struct Library* RTG3DBase = o->registry;
     waitRTGDrawable(o);
     for (unsigned i = 0; i < sizeof(o->slots) / sizeof(o->slots[0]); ++i) {
-        releaseSlot(o, &o->slots[i]);
+        struct UploadSlot* slot = &o->slots[i];
+        releaseSlotImages(o, slot);
+        if (slot->buffer) {
+            o->binding.operations->destroyResource(o->binding.context, slot->buffer);
+        }
     }
     for (unsigned i = 0; i < 3; ++i) {
         if (o->programs[i].handle) {
@@ -276,13 +284,22 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
             ops->wait(ctx, slot->fence) != RTG3D_OK) {
             return FALSE;
         }
-        releaseSlot(o, slot);
+        releaseSlotImages(o, slot);
     }
     ULONG size = stride * count;
     ULONG uvBytes = units ? 4 * sizeof(float) * count : 0;
-    struct RTG3DResourceInfo info = {.size = sizeof(info), .kind = RTG3D_BUFFER, .byteSize = size + uvBytes};
-    if (ops->createResource(ctx, &info, &slot->buffer) != RTG3D_OK) {
-        return FALSE;
+    if (size + uvBytes > slot->capacity) {
+        if (slot->buffer) {
+            ops->destroyResource(ctx, slot->buffer);
+            slot->buffer = 0;
+            slot->capacity = 0;
+        }
+
+        struct RTG3DResourceInfo info = {.size = sizeof(info), .kind = RTG3D_BUFFER, .byteSize = size + uvBytes};
+        if (ops->createResource(ctx, &info, &slot->buffer) != RTG3D_OK) {
+            return FALSE;
+        }
+        slot->capacity = info.byteSize;
     }
     struct RTG3DTransfer transfer = {.size = sizeof(transfer), .resource = slot->buffer,
         .data = (APTR)vertices, .byteCount = size};
@@ -324,7 +341,7 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
     }
     for (unsigned i = 0; i < units; ++i) {
         slot->images[i] = textures[i].image;
-        ++slot->images[i]->references;
+        retainRTGImage(slot->images[i]);
     }
     slot->fence = o->latest;
     o->next = (o->next + 1) % (sizeof(o->slots) / sizeof(o->slots[0]));

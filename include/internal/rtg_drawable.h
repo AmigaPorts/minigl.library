@@ -16,6 +16,7 @@ struct RTGImageLevel {
     ULONG width, height, pitch;
 };
 struct RTGImage* createRTGImage(struct RTGDrawable* owner, const struct RTGImageLevel* levels, unsigned count);
+void retainRTGImage(struct RTGImage* image);
 void releaseRTGImage(struct RTGDrawable* owner, struct RTGImage* image);
 BOOL hasRTGDepth(const struct RTGDrawable* owner);
 LONG openRTGDrawable(struct BitMap* bitmap, ULONG mode, struct Window* window, UWORD width,

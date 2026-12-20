@@ -101,6 +101,8 @@ void initContextState(GLcontext context)
     context->MinTriArea = 0.5f;
     context->CurrentPointSize = context->CurrentLineWidth = 1.0f;
     context->TexGenModeS = context->TexGenModeT = GL_EYE_LINEAR;
+    context->ObjectPlaneS[0] = context->EyePlaneS[0] = 1.0f;
+    context->ObjectPlaneT[1] = context->EyePlaneT[1] = 1.0f;
     context->CurrentIndex = 1.0f;
     context->CurrentEdgeFlag = GL_TRUE;
     context->ReadBufferMode = context->DrawBufferMode = GL_FRONT;

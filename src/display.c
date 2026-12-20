@@ -386,11 +386,16 @@ void MGLSwitchDisplay(GLcontext gl)
 {
     struct NvidiaContext* nv = (struct NvidiaContext*)gl;
     MGLUnlockDisplay(gl);
+    if (!submitPendingTriangles(nv)) {
+        return;
+    }
     if (gl->DoSync && nv->owned_screen) {
         WaitTOF();
     }
     if ((!drawableProvider(nv->drawable) && !resolveContext(nv)) || !presentWindowDrawable(nv->drawable)) {
         GLFlagError(gl, 1, GL_INVALID_OPERATION);
+    } else {
+        nv->dirty = FALSE;
     }
 }
 
