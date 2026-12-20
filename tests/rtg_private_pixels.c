@@ -141,6 +141,38 @@ static void fogFrame(void)
     glDisable(GL_BLEND);
 }
 
+static const struct Sample environmentSamples[] = {
+    {"add green to red", 20, 20, 255, 255, 0},
+    {"blend toward blue environment", 48, 20, 255, 0, 0},
+    {"half-alpha green decal", 76, 20, 127, 128, 0},
+    {"outside geometry", 4, 4, 0, 0, 255}
+};
+
+static void environmentFrame(void)
+{
+    const GLubyte greenHalf[] = {0, 255, 0, 128};
+    GLfloat blue[] = {0, 0, 1, 1};
+    GLuint texture;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, greenHalf);
+    glEnable(GL_TEXTURE_2D);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glColor4ub(255, 0, 0, 255);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+    rectangle(8, 8, 32, 40, 0.0f);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND);
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, blue);
+    glColor4ub(255, 255, 0, 255);
+    rectangle(32, 8, 64, 40, 0.0f);
+    glColor4ub(255, 0, 0, 255);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+    rectangle(64, 8, 88, 40, 0.0f);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &texture);
+}
+
 static BOOL testMode(ULONG mode)
 {
     if (!p96GetModeIDAttr(mode, P96IDA_ISP96)) {
@@ -218,7 +250,12 @@ static BOOL testMode(ULONG mode)
     before &= privatePixels(width, height, fogSamples, count);
     BOOL fog = frameResult(bitmap, fogSamples, count);
     printf("Fog frame %s\n", fog ? "pass" : "FAIL");
-    ok = before && first && second && offset && alpha && fog;
+    environmentFrame();
+    count = sizeof(environmentSamples) / sizeof(*environmentSamples);
+    before &= privatePixels(width, height, environmentSamples, count);
+    BOOL environment = frameResult(bitmap, environmentSamples, count);
+    printf("Texture environment frame %s\n", environment ? "pass" : "FAIL");
+    ok = before && first && second && offset && alpha && fog && environment;
     if (ok) {
         puts("PASS MiniGL RTG3D private readback before presentation");
     }

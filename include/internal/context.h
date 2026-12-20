@@ -15,7 +15,8 @@ struct NvidiaContext {
     BOOL dirty;
     struct G84TextureCoordinates coordinates[NVIDIA_TRIANGLE_BATCH_MAX];
     struct G84RenderState render;
-    UBYTE source_unit[2], texture_units, replace_color;
+    UBYTE source_unit[2], texture_units;
+    ULONG replace_color;
     APTR tile_alloc;
     BOOL tile_valid, tile_dirty, linear_locked;
     struct G84ClipVertex batch[NVIDIA_TRIANGLE_BATCH_MAX];
@@ -50,7 +51,7 @@ extern struct ContextOptions contextOptions;
 void resetContextOptions(void);
 void initContextState(GLcontext context);
 BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindings);
-BOOL bindContextTextures(struct NvidiaContext* nv);
+BOOL bindContextTextures(struct NvidiaContext* nv, BOOL provider);
 BOOL resolveContext(struct NvidiaContext* nv);
 BOOL submitPendingTriangles(struct NvidiaContext* nv);
 void releaseRenderStorage(struct NvidiaContext* nv);

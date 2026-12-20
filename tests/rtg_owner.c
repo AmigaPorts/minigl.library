@@ -55,6 +55,8 @@ static BOOL sphereTest;
 static unsigned sphereDraws;
 static BOOL fogTest;
 static unsigned fogDraws;
+static BOOL environmentTest;
+static unsigned environmentDraws;
 
 static unsigned batchVertices(void)
 {
@@ -165,6 +167,22 @@ static LONG readDrawable(APTR c, const struct RTG3DTransfer* transfer)
 static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
 {
     CHECK(p->sourceCount==2 && p->glslVersion==300);
+    if (environmentTest) {
+        const char* fragment = p->sources[1].source;
+        CHECK(strstr(fragment, "texture(firstImage") && strstr(fragment, "texture(secondImage"));
+        if (strstr(fragment, "min(result.rgb")) {
+            *h = 47;
+        } else if (strstr(fragment, "secondEnv")) {
+            *h = 48;
+        } else if (strstr(fragment, "result.a = texel.a;")) {
+            *h = 50;
+        } else {
+            CHECK(strstr(fragment, "mix(result.rgb, texel.rgb, texel.a)") != NULL);
+            *h = 49;
+        }
+        ++programs;
+        return RTG3D_OK;
+    }
     if (fogTest) {
         const char* fragment = p->sources[1].source;
         CHECK(strstr(fragment, "gl_FragCoord.w") && strstr(fragment, "result.rgb"));
@@ -193,9 +211,17 @@ static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
     }
     ++programs; *h=two ? 42:43; return 0;
 }
-static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h>=42 && h<=46);++deleted; }
+static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h>=42 && h<=50);++deleted; }
 static LONG reflect(APTR c,RTG3DHandle h,ULONG f,ULONG i,char* n,ULONG l,struct RTG3DReflection* r)
 {
+    if (environmentTest && f == RTG3D_UNIFORM && i < 3) {
+        const char* names[] = {"secondImage", "firstImage", "secondEnv"};
+        strcpy(n, names[i]);
+        r->type = i == 2 ? 0x8b52 : 0x8b5e;
+        r->location = 40 + i;
+        r->elements = 1;
+        return RTG3D_OK;
+    }
     if (fogTest && f == RTG3D_UNIFORM && i < 4) {
         const char* names[] = {"fogParams", "firstImage", "fogColor", "alphaTest"};
         strcpy(n, names[i]);
@@ -237,6 +263,34 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
         CHECK(k->mask==(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT) && k->colorWriteMask==15 && !k->target);
         CHECK(k->rect.width==width && k->rect.height==height && k->color[2]==1.f && k->depth==0.5f);
         ++clears;
+    } else if (environmentTest) {
+        const struct RTG3DDraw* d = &p->data.draw;
+        const struct RTG3DBindings* bind = d->bindings;
+        unsigned blend = environmentDraws == 1 || environmentDraws == 2;
+        const ULONG expected[] = {47, 48, 48, 49, 50, 49, 49};
+        CHECK(environmentDraws < sizeof(expected) / sizeof(*expected) &&
+            d->program == expected[environmentDraws] && d->count == 3);
+        CHECK(bind->textureCount == 2 && bind->uniformCount == 2 + blend);
+        if (bind->uniformCount == 2 + blend) {
+            const struct RTG3DUniform* u = bind->uniforms;
+            CHECK(u[0].location == 41 && u[1].location == 40);
+            if (blend) {
+                const float* color = u[2].values;
+                CHECK(u[2].location == 42 && u[2].byteCount == 16);
+                CHECK(color[0] == (environmentDraws == 1) && color[1] == (environmentDraws == 2));
+                CHECK(color[2] == 0.0f);
+            }
+        }
+        if (environmentDraws >= 4 && bind->textureCount == 2) {
+            const ULONG rgba[] = {0xffffff77, 0x112233ff, 0x111111ff};
+            CHECK(environmentDraws < 7 &&
+                resources[bind->textures[1].image].color[0] == rgba[environmentDraws - 4]);
+        }
+        resources[bind->attribs[0].buffer].last = fence + 1;
+        for (unsigned i = 0; i < bind->textureCount; ++i) {
+            resources[bind->textures[i].image].last = fence + 1;
+        }
+        ++environmentDraws;
     } else if (fogTest) {
         const struct RTG3DDraw* d = &p->data.draw;
         const struct RTG3DBindings* bind = d->bindings;
@@ -434,6 +488,46 @@ static void frame(BOOL windowed)
     mglDeleteContext();
 }
 
+static void environmentFrame(void)
+{
+    GLuint textures[2];
+    ULONG white = 0xffffffff;
+    glGenTextures(2, textures);
+    for (unsigned i = 0; i < 2; ++i) {
+        glActiveTextureARB(GL_TEXTURE0_ARB + i);
+        glBindTexture(GL_TEXTURE_2D, textures[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+        glEnable(GL_TEXTURE_2D);
+    }
+    glDisable(GL_CULL_FACE);
+
+    GLfloat red[] = {1, 0, 0, 1}, green[] = {0, 1, 0, 1};
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+    triangle();
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND);
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, red);
+    triangle();
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, green);
+    triangle();
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+    triangle();
+
+    /* Partial replacements must keep the first stage active. */
+    ULONG texel = 0x11223377;
+    GLint formats[] = {GL_ALPHA, GL_RGB, GL_LUMINANCE};
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    for (unsigned i = 0; i < 3; ++i) {
+        glTexImage2D(GL_TEXTURE_2D, 0, formats[i], 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &texel);
+        triangle();
+    }
+    mglSwitchDisplay();
+
+    CHECK(environmentDraws == 7 && glGetError() == GL_NO_ERROR);
+    glDeleteTextures(2, textures);
+    mglDeleteContext();
+}
+
 static void fogFrame(void)
 {
     GLuint texture;
@@ -622,6 +716,16 @@ int main(int argc, char **argv)
         CHECK(0);
     }
     fogTest = FALSE;
+    environmentTest = TRUE;
+    formerPrograms = programs;
+    formerDeleted = deleted;
+    if (w && mglCreateContextFromWindow(w)) {
+        environmentFrame();
+        CHECK(programs == formerPrograms + 4 && deleted == formerDeleted + 4);
+    } else {
+        CHECK(0);
+    }
+    environmentTest = FALSE;
     if (w) {
         CloseWindow(w);
     }

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "fixed_shader.h"
+#include "rtg_drawable.h"
 
 #include <dos/dos.h>
 #include <dos/dostags.h>
@@ -101,6 +102,95 @@ const char* const fixedFogFragmentSources[2][3] = {
     }
 };
 
+static char* append(char* end, const char* text)
+{
+    while ((*end = *text++) != '\0') {
+        ++end;
+    }
+    return end;
+}
+
+/* Build only the requested combination, once when the program is linked.
+ * The environment colors are uniforms, so changing a color never recompiles. */
+char* createEnvironmentShader(const struct RTGBoundImage* textures, unsigned units, BOOL alpha, BOOL fog)
+{
+    static const char* const sample[] = {
+        "    texel = texture(firstImage, uv.xy);\n",
+        "    texel = texture(secondImage, uv.zw);\n"
+    };
+    static const char* const blend[] = {
+        "    result.rgb = mix(result.rgb, firstEnv.rgb, texel.rgb);\n",
+        "    result.rgb = mix(result.rgb, secondEnv.rgb, texel.rgb);\n"
+    };
+    if (!units || units > 2 || !textures) {
+        return NULL;
+    }
+
+    const char* parts[16];
+    unsigned count = 0;
+    parts[count++] = "#version 300 es\nprecision highp float;\nin vec4 color;\n" FIRST_IMAGE;
+    if (units == 2) {
+        parts[count++] = SECOND_IMAGE;
+    }
+    for (unsigned i = 0; i < units; ++i) {
+        if (textures[i].mode == RTG_BLEND) {
+            parts[count++] = i ? "uniform vec4 secondEnv;\n" : "uniform vec4 firstEnv;\n";
+        }
+    }
+    if (alpha) {
+        parts[count++] = ALPHA_UNIFORM;
+    }
+    if (fog) {
+        parts[count++] = FOG_UNIFORMS;
+    }
+
+    parts[count++] = "out vec4 result;\nvoid main() {\n    vec4 texel;\n    result = color;\n";
+    for (unsigned i = 0; i < units; ++i) {
+        parts[count++] = sample[i];
+        switch (textures[i].mode) {
+            case RTG_MODULATE:
+                parts[count++] = "    result *= texel;\n";
+                break;
+            case RTG_ADD:
+                parts[count++] = "    result.rgb = min(result.rgb + texel.rgb, vec3(1.0));\n"
+                                 "    result.a *= texel.a;\n";
+                break;
+            case RTG_BLEND:
+                parts[count++] = blend[i];
+                parts[count++] = "    result.a *= texel.a;\n";
+                break;
+            case RTG_DECAL:
+                parts[count++] = "    result.rgb = mix(result.rgb, texel.rgb, texel.a);\n";
+                break;
+            case RTG_REPLACE_ALPHA:
+                parts[count++] = "    result.a = texel.a;\n";
+                break;
+            default:
+                return NULL;
+        }
+    }
+    if (alpha) {
+        parts[count++] = ALPHA_TEST;
+    }
+    if (fog) {
+        parts[count++] = FOG_BLEND;
+    }
+    parts[count++] = "}\n";
+
+    ULONG size = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        size += strlen(parts[i]);
+    }
+    char* source = AllocVec(size, MEMF_ANY);
+    if (source) {
+        char* end = source;
+        for (unsigned i = 0; i < count; ++i) {
+            end = append(end, parts[i]);
+        }
+    }
+    return source;
+}
+
 struct ShaderImage {
     UBYTE* data;
     ULONG size;
@@ -166,14 +256,6 @@ static BOOL runCompiler(const char* command)
         Close(input);
     }
     return ok;
-}
-
-static char* append(char* end, const char* text)
-{
-    while ((*end = *text++) != '\0') {
-        ++end;
-    }
-    return end;
 }
 
 static void makePath(char* path, const char* directory, const char* name)

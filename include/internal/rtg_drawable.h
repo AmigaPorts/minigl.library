@@ -21,11 +21,24 @@ struct RTGFixedState {
     float fogColor[4], fogParams[4];
 };
 
+enum RTGTextureMode {
+    RTG_MODULATE,
+    RTG_ADD,
+    RTG_BLEND,
+    RTG_DECAL,
+    RTG_REPLACE_ALPHA,
+    RTG_TEXTURE_MODES
+};
+
 struct RTGImage;
 struct RTGBoundImage {
     struct RTGImage* image;
     struct RTG3DTextureBinding sampler;
+    enum RTGTextureMode mode;
+    float environment[4];
 };
+char* createEnvironmentShader(const struct RTGBoundImage* textures, unsigned units, BOOL alpha, BOOL fog);
+
 struct RTGImageLevel {
     APTR data;
     ULONG width, height, pitch;

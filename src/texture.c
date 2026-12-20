@@ -13,7 +13,7 @@ struct TextureLevel {
     UBYTE* data;
     UWORD width, height;
     ULONG pitch;
-    BOOL opaque;
+    BOOL opaque, alphaOnly, luminance;
 };
 
 struct Texture {
@@ -499,7 +499,7 @@ static void unpackTexel(GLcontext gl, UBYTE* dest, const UBYTE* src, GLenum form
 }
 
 static BOOL upload(GLcontext gl, struct TextureLevel* image, int x, int y, int width, int height, GLenum format,
-    GLenum type, const void* pixels, BOOL opaque)
+    GLenum type, const void* pixels)
 {
     unsigned bpp = pixelBytes(format, type);
     if (!bpp) {
@@ -526,13 +526,20 @@ static BOOL upload(GLcontext gl, struct TextureLevel* image, int x, int y, int w
     const UBYTE* in = (const UBYTE*)pixels + (ULONG)offset;
     UBYTE* out = image->data + y * image->pitch + x * 4;
     for (int i = 0; i < height; ++i) {
-        if (!opaque && type == GL_UNSIGNED_BYTE && (format == 4 || format == GL_RGBA)) {
+        if (!image->opaque && !image->alphaOnly && !image->luminance &&
+            type == GL_UNSIGNED_BYTE && (format == 4 || format == GL_RGBA)) {
             memcpy(out, in, width * 4);
         } else {
             for (int j = 0; j < width; ++j) {
-                unpackTexel(gl, out + 4 * j, in + bpp * j, format, type);
-                if (opaque) {
-                    out[4 * j + 3] = 255;
+                UBYTE* texel = out + 4 * j;
+                unpackTexel(gl, texel, in + bpp * j, format, type);
+                if (image->opaque) {
+                    texel[3] = 255;
+                }
+                if (image->alphaOnly) {
+                    texel[0] = texel[1] = texel[2] = 255;
+                } else if (image->luminance) {
+                    texel[1] = texel[2] = texel[0];
                 }
             }
         }
@@ -574,9 +581,13 @@ void GLTexImage2D(GLcontext gl, GLenum target, GLint level, GLint internalformat
         }
         image.data = (UBYTE*)(((ULONG)image.allocation + 255) & ~255UL);
     }
-    BOOL opaque = internalformat == GL_RGB || internalformat == 3 || internalformat == GL_RGB5 || internalformat == GL_RGB8;
-    image.opaque = opaque;
-    if (!upload(gl, &image, 0, 0, width, height, format, type, pixels, opaque)) {
+    BOOL luminance = internalformat == 1 || internalformat == GL_LUMINANCE || internalformat == GL_LUMINANCE8;
+    image.luminance = luminance || internalformat == 2 || internalformat == GL_LUMINANCE_ALPHA ||
+        internalformat == GL_LUMINANCE8_ALPHA8;
+    image.opaque = luminance || internalformat == GL_RGB || internalformat == 3 ||
+        internalformat == GL_RGB5 || internalformat == GL_RGB8;
+    image.alphaOnly = internalformat == GL_ALPHA || internalformat == GL_ALPHA8;
+    if (!upload(gl, &image, 0, 0, width, height, format, type, pixels)) {
         if (image.allocation) {
             freeDrawableMemory(nv->drawable, image.allocation);
         }
@@ -596,7 +607,7 @@ void GLTexImage2D(GLcontext gl, GLenum target, GLint level, GLint internalformat
         texture->state.width = width;
         texture->state.height = height;
         texture->state.resident = image.allocation != NULL;
-        texture->state.no_alpha = opaque;
+        texture->state.no_alpha = image.opaque;
     }
     gl->backend.bound_texture[gl->ActiveTexture] = &texture->state;
 }
@@ -628,7 +639,7 @@ void GLTexSubImage2D(GLcontext gl, GLenum target, GLint level, GLint x, GLint y,
         GLFlagError(gl, 1, GL_INVALID_OPERATION);
         return;
     }
-    if (upload(gl, image, x, y, width, height, format, type, pixels, image->opaque)) {
+    if (upload(gl, image, x, y, width, height, format, type, pixels)) {
         releaseRTGImage(drawableProvider(nv->drawable), texture->providerImage);
         texture->providerImage = NULL;
     }
@@ -1056,7 +1067,7 @@ void MGLDrawMultitexBuffer(GLcontext gl, GLenum src, GLenum dst, GLenum env)
     GLBlendFunc(gl, src, dst);
 }
 
-BOOL bindContextTextures(struct NvidiaContext* nv)
+BOOL bindContextTextures(struct NvidiaContext* nv, BOOL provider)
 {
     GLcontext gl = &nv->gl;
     nv->texture_units = 0;
@@ -1072,10 +1083,20 @@ BOOL bindContextTextures(struct NvidiaContext* nv)
         if (!tex || !tex->levels[0].data) {
             continue;
         }
-        if (gl->TexEnv[unit] == GL_REPLACE) {
-            nv->texture_units = 0;
-            nv->replace_color = tex->levels[0].opaque ? 7 : 15;
-        } else if (gl->TexEnv[unit] != GL_MODULATE) {
+        GLenum mode = gl->TexEnv[unit];
+        if (mode == GL_REPLACE) {
+            /* An RGB replacement keeps the incoming alpha. If a previous
+             * stage supplies it, retain that stage and combine on the GPU. */
+            if (provider && tex->levels[0].alphaOnly) {
+                if (!nv->texture_units) {
+                    nv->replace_color = 0xff000000UL;
+                }
+            } else if (!provider || !nv->texture_units || !tex->levels[0].opaque) {
+                nv->texture_units = 0;
+                nv->replace_color = tex->levels[0].opaque ? 0x00ffffffUL : 0xffffffffUL;
+            }
+        } else if (mode != GL_MODULATE &&
+            (!provider || (mode != GL_ADD && mode != GL_BLEND && mode != GL_DECAL))) {
             return FALSE;
         }
         unsigned index = nv->texture_units++;
@@ -1136,6 +1157,32 @@ BOOL bindProviderTextures(struct NvidiaContext* nv, struct RTGBoundImage* bindin
             .magFilter = state->mag_filter == V3D_TEXFILTER_LINEAR ? GL_LINEAR : GL_NEAREST,
             .wrapS = state->wrap_s == V3D_TEXWRAP_REPEAT ? GL_REPEAT : 0x812f,
             .wrapT = state->wrap_t == V3D_TEXWRAP_REPEAT ? GL_REPEAT : 0x812f}};
+
+        /* Capture the active unit's environment with the image. An alpha-only
+         * texture has white RGB, so modulation affects just the alpha. */
+        if (texture->levels[0].alphaOnly) {
+            if (i && gl->TexEnv[unit] == GL_REPLACE) {
+                bindings[i].mode = RTG_REPLACE_ALPHA;
+            }
+        } else {
+            switch (gl->TexEnv[unit]) {
+                case GL_ADD:
+                    bindings[i].mode = RTG_ADD;
+                    break;
+                case GL_BLEND:
+                    bindings[i].mode = RTG_BLEND;
+                    memcpy(bindings[i].environment, gl->TexEnvColor[unit], 3 * sizeof(float));
+                    break;
+                case GL_DECAL:
+                    bindings[i].mode = RTG_DECAL;
+                    break;
+                case GL_REPLACE:
+                    if (i) {
+                        bindings[i].mode = RTG_DECAL;
+                    }
+                    break;
+            }
+        }
     }
     return TRUE;
 }

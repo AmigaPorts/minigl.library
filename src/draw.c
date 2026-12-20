@@ -171,7 +171,7 @@ static BOOL drawBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD c
                 nv->coordinates[i].t0 = nv->coordinates[i].t1;
             }
             if (nv->replace_color) {
-                nv->batch[i].rgba |= nv->replace_color == 7 ? 0x00ffffffUL : 0xffffffffUL;
+                nv->batch[i].rgba |= nv->replace_color;
             }
         }
     }
@@ -232,7 +232,7 @@ static BOOL finishProviderBatch(struct NvidiaContext* nv, unsigned count)
                 nv->pending_coordinates[i].t0 = nv->pending_coordinates[i].t1;
             }
             if (nv->replace_color) {
-                nv->pending_vertices[i].rgba |= nv->replace_color == 7 ? 0x00ffffffUL : 0xffffffffUL;
+                nv->pending_vertices[i].rgba |= nv->replace_color;
             }
         }
     }
@@ -396,7 +396,7 @@ static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider,
         raster->blendEquationRGB = equations[rgb];
         raster->blendEquationAlpha = equations[alpha];
     }
-    if (!bindContextTextures(nv) || !bindProviderTextures(nv, draw.bindings)) {
+    if (!bindContextTextures(nv, TRUE) || !bindProviderTextures(nv, draw.bindings)) {
         return FALSE;
     }
 
@@ -473,7 +473,7 @@ static void draw(GLcontext gl, GLenum mode, const int* indices, int count, BOOL 
         return;
     }
     BOOL pipeline = hasDrawablePipeline(nv->drawable);
-    if (gl->Lighting_State || gl->Fog_State || (pipeline ? (!prepareRender(nv) || !bindContextTextures(nv)) :
+    if (gl->Lighting_State || gl->Fog_State || (pipeline ? (!prepareRender(nv) || !bindContextTextures(nv, FALSE)) :
         (gl->Texture2D_State[0] || gl->Texture2D_State[1] || gl->DepthTest_State || gl->Blend_State ||
         gl->AlphaTest_State || !gl->ColorMaskR || !gl->ColorMaskG || !gl->ColorMaskB || !gl->ColorMaskA))) {
         GLFlagError(gl, 1, GL_INVALID_OPERATION);
