@@ -58,4 +58,4 @@ BOOL drawRTGTriangles(struct RTGDrawable* owner, const void* vertices, UWORD cou
     const UWORD* indices, UWORD indexCount, ULONG stride, ULONG colorOffset,
     const struct RTGFixedState* state,
     const void* coordinates, const struct RTGBoundImage* textures, unsigned units);
-BOOL presentRTGDrawable(struct RTGDrawable* owner);
+BOOL presentRTGDrawable(struct RTGDrawable* owner, BOOL deferWait);

@@ -392,7 +392,13 @@ void MGLSwitchDisplay(GLcontext gl)
     if (gl->DoSync && nv->owned_screen) {
         WaitTOF();
     }
-    if ((!drawableProvider(nv->drawable) && !resolveContext(nv)) || !presentWindowDrawable(nv->drawable)) {
+
+    /* Only the private screen stays ours until the next swap or context close.
+     * Windows must finish inside the Layers lock and bitmap callers can reuse
+     * the pixels as soon as the swap returns. */
+    BOOL deferWait = nv->owned_screen && gl->RequestedBuffers >= 2 && !gl->DoSync;
+    if ((!drawableProvider(nv->drawable) && !resolveContext(nv)) ||
+        !presentWindowDrawable(nv->drawable, deferWait)) {
         GLFlagError(gl, 1, GL_INVALID_OPERATION);
     } else {
         nv->dirty = FALSE;

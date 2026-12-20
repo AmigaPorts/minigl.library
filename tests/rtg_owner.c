@@ -15,6 +15,8 @@ struct IntuitionBase *IntuitionBase;
 struct GfxBase *GfxBase;
 static unsigned errors, checks, opened, closed, uploaded, clears, draws, programs, deleted, presents, freed;
 static ULONG fence, waited;
+static BOOL busyPresent;
+static ULONG retryFence;
 static struct BitMap* front;
 static APTR owner;
 static BOOL fullscreenTest, automatic;
@@ -405,7 +407,18 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
 static LONG wait(APTR c,RTG3DFence f) { CHECK(f && f<=fence); if(f>waited) waited=f;return 0; }
 static LONG present(APTR c,const struct RTG3DPresentInfo* p, RTG3DFence* f)
 {
-    CHECK(waited<fence);
+    if (busyPresent) {
+        CHECK(p->after == fence && waited < fence);
+        busyPresent = FALSE;
+        retryFence = fence;
+        return RTG3D_BUSY;
+    }
+    if (retryFence) {
+        CHECK(fence == retryFence && waited == retryFence);
+        retryFence = 0;
+    } else {
+        CHECK(waited < fence);
+    }
     CHECK(p->after==fence && p->sourceRect.width==width && p->sourceRect.height==height);
     CHECK(p96GetBitMapAttr(p->bitmap,P96BMA_BOARDMEMBASE)==(ULONG)owner);
     if (fullscreenTest) {
@@ -492,6 +505,7 @@ static void frame(BOOL windowed)
 
     mglSwitchDisplay();
     CHECK(glGetError()==GL_NO_ERROR);
+    CHECK(waited == fence);
     mglDeleteContext();
 }
 
@@ -759,11 +773,35 @@ int main(int argc, char **argv)
         CHECK(!strcmp((const char *)glGetString(GL_RENDERER), "Picasso96 RTG3D"));
         glClearColor(0,0,1,1);
         glClearDepth(0.5);
+
+        mglEnableSync(GL_FALSE);
+        ULONG before = waited;
+        for (unsigned i = 0; i < 12; ++i) {
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            mglSwitchDisplay();
+            CHECK(glGetError() == GL_NO_ERROR && presents == formerPresents + i + 1);
+            CHECK(waited == before);
+        }
+        glFinish();
+        CHECK(waited == fence);
+
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        busyPresent = TRUE;
+        mglSwitchDisplay();
+        CHECK(glGetError() == GL_NO_ERROR && !busyPresent && presents == formerPresents + 13);
+        CHECK(waited == fence - 1);
+
+        mglEnableSync(GL_TRUE);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         mglSwitchDisplay();
-        CHECK(glGetError() == GL_NO_ERROR && presents == formerPresents + 1);
+        CHECK(glGetError() == GL_NO_ERROR && waited == fence);
+
+        mglEnableSync(GL_FALSE);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        mglSwitchDisplay();
+        CHECK(glGetError() == GL_NO_ERROR && waited < fence);
         mglDeleteContext();
-        CHECK(closed == formerCloses + 1);
+        CHECK(closed == formerCloses + 1 && waited == fence);
         ULONG key = LockIBase(0);
         BOOL stillOpen = FALSE;
         for (struct Screen *scan = IntuitionBase->FirstScreen; scan; scan = scan->NextScreen) {
@@ -775,6 +813,7 @@ int main(int argc, char **argv)
     mglChooseWindowMode(GL_FALSE);
     mglChoosePixelDepth(p96GetModeIDAttr(mode, P96IDA_DEPTH));
     automatic = TRUE;
+    mglChooseNumberOfBuffers(1);
     actualWidth = 640;
     actualHeight = 480;
     APTR best = mglCreateContextFromID(MGL_SM_BESTMODE, &actualWidth, &actualHeight);
@@ -784,6 +823,11 @@ int main(int argc, char **argv)
         CHECK(win && GetVPModeID(&win->WScreen->ViewPort) != INVALID_ID);
         CHECK(win && win->Width == 640 && win->Height == 480);
         CHECK(!strcmp((const char *)glGetString(GL_RENDERER), "Picasso96 RTG3D"));
+        glClearColor(0, 0, 1, 1);
+        glClearDepth(0.5);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        mglSwitchDisplay();
+        CHECK(glGetError() == GL_NO_ERROR && waited == fence);
         mglDeleteContext();
     }
     CHECK(opened == formerOpens + 1 + hasQuery && closed == formerCloses + 1 + hasQuery);

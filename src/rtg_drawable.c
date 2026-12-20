@@ -501,7 +501,7 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
     return TRUE;
 }
 
-BOOL presentRTGDrawable(struct RTGDrawable* o)
+BOOL presentRTGDrawable(struct RTGDrawable* o, BOOL deferWait)
 {
     if (o->window) {
         return rtg3dPresentWindow(o->window, &o->latest) == RTG3D_OK;
@@ -510,9 +510,15 @@ BOOL presentRTGDrawable(struct RTGDrawable* o)
     struct RTG3DPresentInfo info = {.size = sizeof(info), .bitmap = o->destination,
         .sourceRect = {0, 0, o->width, o->height}, .after = o->latest};
     RTG3DFence fence = 0;
-    if (o->binding.operations->present(o->binding.context, &info, &fence) != RTG3D_OK || !fence) {
+    const struct RTG3DOperations* ops = o->binding.operations;
+    LONG rc = ops->present(o->binding.context, &info, &fence);
+    if (rc == RTG3D_BUSY && o->latest && waitRTGDrawable(o)) {
+        rc = ops->present(o->binding.context, &info, &fence);
+    }
+    if (rc != RTG3D_OK || !fence) {
         return FALSE;
     }
+
     o->latest = fence;
-    return waitRTGDrawable(o);
+    return deferWait || waitRTGDrawable(o);
 }

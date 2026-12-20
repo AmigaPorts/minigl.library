@@ -478,10 +478,10 @@ static ULONG presentClip(struct Hook* hook asm("a0"), const struct ClipMessage* 
     return 0;
 }
 
-BOOL presentWindowDrawable(struct WindowDrawable* drawable)
+BOOL presentWindowDrawable(struct WindowDrawable* drawable, BOOL deferWait)
 {
     if (drawable->provider) {
-        return presentRTGDrawable(drawable->provider);
+        return presentRTGDrawable(drawable->provider, deferWait);
     }
     if (drawable->bitmap) {
         return TRUE;

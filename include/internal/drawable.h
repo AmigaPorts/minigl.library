@@ -28,4 +28,4 @@ void closeWindowDrawable(struct WindowDrawable* drawable);
 struct G84DrawTarget* windowDrawTarget(struct WindowDrawable* drawable);
 BOOL drawWindowTriangles(APTR drawable, const struct G84ClipVertex* vertices, UWORD count);
 void clearWindowDrawable(struct WindowDrawable* drawable, UBYTE red, UBYTE green, UBYTE blue, UBYTE alpha);
-BOOL presentWindowDrawable(struct WindowDrawable* drawable);
+BOOL presentWindowDrawable(struct WindowDrawable* drawable, BOOL deferWait);

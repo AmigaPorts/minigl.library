@@ -605,7 +605,7 @@ void MGLFlushPendingRender(GLcontext gl)
         return;
     }
     if (nv->dirty && gl->DrawBufferMode == GL_FRONT && gl->RequestedBuffers < 2) {
-        if (resolveContext(nv) && presentWindowDrawable(nv->drawable)) {
+        if (resolveContext(nv) && presentWindowDrawable(nv->drawable, FALSE)) {
             nv->dirty = FALSE;
         }
     }
