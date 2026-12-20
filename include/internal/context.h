@@ -23,6 +23,7 @@ struct NvidiaContext {
     struct G84ClipVertex pending_vertices[NVIDIA_TRIANGLE_BATCH_MAX];
     struct G84TextureCoordinates pending_coordinates[NVIDIA_TRIANGLE_BATCH_MAX];
     struct RTGFixedState pending_state_rtg;
+    struct RTGSphereTransform pending_sphere;
     struct RTGBoundImage pending_images[2];
     UBYTE pending_units;
     UWORD pending_count;

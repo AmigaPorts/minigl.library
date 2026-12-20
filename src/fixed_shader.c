@@ -9,18 +9,41 @@
 #include <proto/exec.h>
 #include <string.h>
 
-const char fixedVertexSource[] =
-    "#version 300 es\n"
-    "layout(location = 0) in vec4 position;\n"
-    "layout(location = 1) in float packedColor;\n"
-    "layout(location = 2) in vec4 coordinates;\n"
-    "out highp vec4 color;\n"
+#define VERTEX_INPUTS \
+    "#version 300 es\n" \
+    "layout(location = 0) in vec4 position;\n" \
+    "layout(location = 1) in float packedColor;\n" \
+    "layout(location = 2) in vec4 coordinates;\n" \
+    "out highp vec4 color;\n" \
     "out highp vec4 uv;\n"
+
+#define VERTEX_COLOR \
+    "    uint rgba = floatBitsToUint(packedColor);\n" \
+    "    color = vec4(uvec4(rgba, rgba >> 8u, rgba >> 16u, rgba >> 24u) & 255u) / 255.0;\n"
+
+const char fixedVertexSource[] =
+    VERTEX_INPUTS
     "void main() {\n"
     "    gl_Position = position;\n"
-    "    uint rgba = floatBitsToUint(packedColor);\n"
-    "    color = vec4(uvec4(rgba, rgba >> 8u, rgba >> 16u, rgba >> 24u) & 255u) / 255.0;\n"
+    VERTEX_COLOR
     "    uv = coordinates;\n"
+    "}\n";
+
+const char sphereVertexSource[] =
+    VERTEX_INPUTS
+    "uniform mat4 combined;\n"
+    "uniform mat4 modelView;\n"
+    "uniform mat3 normalMatrix;\n"
+    "void main() {\n"
+    "    gl_Position = combined * position;\n"
+    VERTEX_COLOR
+    "    vec3 eye = (modelView * position).xyz;\n"
+    "    vec3 normal = normalMatrix * coordinates.xyz;\n"
+    "    vec3 r = reflect(eye, normal);\n"
+    "    r.z += length(eye);\n"
+    "    float len = length(r);\n"
+    "    float scale = len > 0.0 ? 0.5 / len : 0.0;\n"
+    "    uv = vec4(0.5 + r.xy * scale, 0.0, 0.0);\n"
     "}\n";
 
 #define FRAGMENT(inputs, value, uniforms, test) \

@@ -237,6 +237,44 @@ unsigned buildTriangleIndices(GLenum mode, unsigned first, unsigned count, UWORD
     return dst - indices;
 }
 
+BOOL prepareSphereMap(GLcontext context, unsigned count)
+{
+    if (!context->TextureGenS_State || !context->TextureGenT_State ||
+        !sphereMap(context->TexGenModeS) || !sphereMap(context->TexGenModeT) || !context->NormalBuffer) {
+        return FALSE;
+    }
+
+    for (unsigned i = 0; i < count; ++i) {
+        if (context->VertexBuffer[i].normal >= context->VertexBufferSize) {
+            return FALSE;
+        }
+    }
+
+    if (!context->CombinedValid) {
+        m_CombineMatrices(context);
+    }
+    if (!context->InvRotValid) {
+        m_BuildInverted(context);
+    }
+
+    return TRUE;
+}
+
+/* Sphere mapping generates both coordinates. Reuse the UV attribute for
+ * the object-space normal without increasing the vertex upload size. */
+void gatherSphereVertices(GLcontext context, unsigned count, struct G84ClipVertex* out,
+    struct G84TextureCoordinates* normals)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        const MGLVertex* source = &context->VertexBuffer[i];
+        const MGLNormal* n = &context->NormalBuffer[source->normal];
+
+        out[i] = (struct G84ClipVertex){source->v.x, source->v.y, source->v.z, source->v.w,
+            packColor(&source->color)};
+        normals[i] = (struct G84TextureCoordinates){n->x, n->y, n->z, 0.0f};
+    }
+}
+
 void transformVertices(GLcontext context, unsigned count, struct G84ClipVertex* out,
     struct G84TextureCoordinates* coords)
 {

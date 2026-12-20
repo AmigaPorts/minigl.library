@@ -6,7 +6,14 @@
 struct Window;
 struct RTGDrawable;
 
+struct RTGSphereTransform {
+    float combined[16];
+    float modelView[16];
+    float normal[9];
+};
+
 struct RTGFixedState {
+    const struct RTGSphereTransform* sphere;
     struct RTG3DDepthBiasRaster depth;
     BOOL alphaTest;
     float alpha[4];

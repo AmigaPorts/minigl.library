@@ -270,6 +270,33 @@ static BOOL sharedCorners(GLenum mode)
         mode == GL_QUADS || mode == GL_QUAD_STRIP;
 }
 
+/* A pending draw owns its transforms until submission. A later glRotate
+ * or glPopMatrix must never affect vertices already in the batch. */
+static BOOL bindSphereTransform(struct ProviderDraw* draw)
+{
+    struct NvidiaContext* nv = draw->nv;
+    GLcontext context = &nv->gl;
+    struct RTGSphereTransform* saved = &nv->pending_sphere;
+
+    if (nv->pending_count && nv->pending_state_rtg.sphere &&
+        (memcmp(saved->combined, context->CombinedMatrix.v, sizeof(saved->combined)) ||
+         memcmp(saved->modelView, CurrentMV->v, sizeof(saved->modelView)) ||
+         memcmp(saved->normal, context->InvRot, sizeof(saved->normal)))) {
+        if (!submitPendingTriangles(nv)) {
+            return FALSE;
+        }
+    }
+
+    if (!nv->pending_count || !nv->pending_state_rtg.sphere) {
+        memcpy(saved->combined, context->CombinedMatrix.v, sizeof(saved->combined));
+        memcpy(saved->modelView, CurrentMV->v, sizeof(saved->modelView));
+        memcpy(saved->normal, context->InvRot, sizeof(saved->normal));
+    }
+
+    draw->state.sphere = saved;
+    return TRUE;
+}
+
 static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider, GLenum mode,
     const int* indices, int count, BOOL clipped)
 {
@@ -341,32 +368,52 @@ static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider,
 
     /* Flat shading can assign a different provoking color to a shared corner.
      * Keep those draws and CPU-cullable triangles on the expanded path. */
-    if (!indices && !clipped && !gl->CullFace_State && gl->ShadeModel == GL_SMOOTH &&
-        count >= 4 && count <= NVIDIA_TRIANGLE_BATCH_MAX && (GLuint)count <= gl->VertexBufferPointer &&
-        gl->VertexBuffer && sharedCorners(mode)) {
+    BOOL compact = !indices && !clipped && !gl->CullFace_State && gl->ShadeModel == GL_SMOOTH &&
+        count >= 3 && count <= NVIDIA_TRIANGLE_BATCH_MAX && (GLuint)count <= gl->VertexBufferPointer &&
+        gl->VertexBuffer;
+    BOOL shared = compact && count >= 4 && sharedCorners(mode);
+    BOOL sphere = (shared || (compact && mode == GL_TRIANGLES && count % 3 == 0)) &&
+        nv->texture_units == 1 && nv->source_unit[0] == 0 && prepareSphereMap(gl, count);
+
+    if (shared || sphere) {
         if (mode == GL_QUADS) {
             count -= count % 4;
         } else if (mode == GL_QUAD_STRIP) {
             count -= count % 2;
         }
 
+        if (sphere && !bindSphereTransform(&draw)) {
+            return FALSE;
+        }
         if (!prepareProviderBatch(&draw, count)) {
             return FALSE;
         }
 
-        /* Promote any preceding independent triangles without a batch flush. */
         unsigned first = nv->pending_count;
-        if (!nv->pending_index_count) {
+        if (sphere) {
+            gatherSphereVertices(gl, count, nv->pending_vertices + first, nv->pending_coordinates + first);
+        } else {
+            transformVertices(gl, count, nv->pending_vertices + first,
+                nv->texture_units ? nv->pending_coordinates + first : NULL);
+        }
+
+        /* Promote any preceding independent triangles without a batch flush. */
+        if (shared && !nv->pending_index_count) {
             for (unsigned i = 0; i < first; ++i) {
                 nv->pending_indices[i] = i;
             }
             nv->pending_index_count = first;
         }
 
-        transformVertices(gl, count, nv->pending_vertices + first,
-            nv->texture_units ? nv->pending_coordinates + first : NULL);
-        nv->pending_index_count += buildTriangleIndices(mode, first, count,
-            nv->pending_indices + nv->pending_index_count);
+        if (shared) {
+            nv->pending_index_count += buildTriangleIndices(mode, first, count,
+                nv->pending_indices + nv->pending_index_count);
+        } else if (nv->pending_index_count) {
+            for (unsigned i = first; i < first + count; ++i) {
+                nv->pending_indices[nv->pending_index_count++] = i;
+            }
+        }
+
         return finishProviderBatch(nv, count);
     }
 

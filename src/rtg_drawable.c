@@ -11,6 +11,7 @@
 #include <string.h>
 
 extern const char fixedVertexSource[];
+extern const char sphereVertexSource[];
 extern const char* const fixedFragmentSources[];
 extern const char* const fixedAlphaFragmentSources[];
 
@@ -23,6 +24,9 @@ struct FixedProgram {
     RTG3DHandle handle;
     LONG samplerLocations[2];
     LONG alphaLocation;
+    LONG combinedLocation;
+    LONG modelViewLocation;
+    LONG normalLocation;
 };
 
 struct UploadSlot {
@@ -32,13 +36,16 @@ struct UploadSlot {
     RTG3DFence fence;
 };
 
+/* The first three programs use explicit UVs with zero to two textures. */
+enum { SPHERE_PROGRAM = 3, PROGRAM_COUNT };
+
 struct RTGDrawable {
     struct Library* registry;
     struct RTG3DBinding binding;
     struct BitMap* destination;
     struct RTG3DWindow* window;
     UWORD width, height;
-    struct FixedProgram programs[2][3];
+    struct FixedProgram programs[2][PROGRAM_COUNT];
     struct RTG3DCaps caps;
     RTG3DFence latest;
     struct UploadSlot slots[3];
@@ -170,8 +177,8 @@ void closeRTGDrawable(struct RTGDrawable* o)
         }
     }
     for (unsigned alpha = 0; alpha < 2; ++alpha) {
-        for (unsigned units = 0; units < 3; ++units) {
-            RTG3DHandle handle = o->programs[alpha][units].handle;
+        for (unsigned i = 0; i < PROGRAM_COUNT; ++i) {
+            RTG3DHandle handle = o->programs[alpha][i].handle;
             if (handle) {
                 o->binding.operations->destroyProgram(o->binding.context, handle);
             }
@@ -260,12 +267,18 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         return FALSE;
     }
     unsigned alpha = !!state->alphaTest;
-    unsigned uniformCount = units + alpha;
-    struct FixedProgram* program = &o->programs[alpha][units];
+    const struct RTGSphereTransform* sphere = state->sphere;
+    if (sphere && units != 1) {
+        return FALSE;
+    }
+
+    unsigned uniformCount = units + alpha + (sphere ? 3 : 0);
+    struct FixedProgram* program = &o->programs[alpha][sphere ? SPHERE_PROGRAM : units];
     if (!program->handle) {
+        const char* vertex = sphere ? sphereVertexSource : fixedVertexSource;
         const char* fragment = alpha ? fixedAlphaFragmentSources[units] : fixedFragmentSources[units];
         const struct RTG3DShaderSource source[] = {
-            {RTG3D_VERTEX_SHADER, strlen(fixedVertexSource), fixedVertexSource},
+            {RTG3D_VERTEX_SHADER, strlen(vertex), vertex},
             {RTG3D_FRAGMENT_SHADER, strlen(fragment), fragment}};
         const struct RTG3DProgramInfo info = {.size = sizeof(info), .sourceCount = 2,
             .sources = source, .glslVersion = 300};
@@ -283,6 +296,22 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
             if (alpha && r.type == 0x8b52 && !strcmp(name, "alphaTest")) {
                 program->alphaLocation = r.location;
                 found |= 1U << units;
+                continue;
+            }
+
+            if (sphere && r.type == 0x8b5c && !strcmp(name, "combined")) {
+                program->combinedLocation = r.location;
+                found |= 1U << (units + alpha);
+                continue;
+            }
+            if (sphere && r.type == 0x8b5c && !strcmp(name, "modelView")) {
+                program->modelViewLocation = r.location;
+                found |= 1U << (units + alpha + 1);
+                continue;
+            }
+            if (sphere && r.type == 0x8b5b && !strcmp(name, "normalMatrix")) {
+                program->normalLocation = r.location;
+                found |= 1U << (units + alpha + 2);
                 continue;
             }
 
@@ -355,7 +384,7 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         {slot->buffer, 2, units ? size : 0, units ? 4 * sizeof(float) : stride, 4, 0x1406}
     };
     struct RTG3DTextureBinding samples[2];
-    struct RTG3DUniform uniforms[3];
+    struct RTG3DUniform uniforms[5];
     ULONG samplerUnits[2] = {0, 1};
     for (unsigned i = 0; i < units; ++i) {
         samples[i] = textures[i].sampler;
@@ -365,6 +394,16 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
     }
     if (alpha) {
         uniforms[units] = (struct RTG3DUniform){program->alphaLocation, 1, sizeof(state->alpha), state->alpha};
+    }
+    if (sphere) {
+        /* MiniGL stores the inverse rotation row by row. As a column-major
+         * GLSL matrix these same nine floats are its inverse transpose. */
+        uniforms[units + alpha] = (struct RTG3DUniform){program->combinedLocation, 1,
+            sizeof(sphere->combined), sphere->combined};
+        uniforms[units + alpha + 1] = (struct RTG3DUniform){program->modelViewLocation, 1,
+            sizeof(sphere->modelView), sphere->modelView};
+        uniforms[units + alpha + 2] = (struct RTG3DUniform){program->normalLocation, 1,
+            sizeof(sphere->normal), sphere->normal};
     }
     struct RTG3DBindings b = {.size = sizeof(b), .attribCount = 3, .attribs = attrs,
         .textureCount = units, .textures = samples, .uniformCount = uniformCount, .uniforms = uniforms};

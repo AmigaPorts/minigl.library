@@ -51,9 +51,15 @@ static void end(APTR c) { CHECK(c==owner); ++closed; }
 static BOOL depthCap = TRUE;
 static BOOL biasCap = TRUE;
 
+static BOOL sphereTest;
+static unsigned sphereDraws;
+
 static unsigned batchVertices(void)
 {
     /* Repeat the first triangle in the window. Bitmap draws are synchronous. */
+    if (sphereTest) {
+        return sphereDraws ? 3 : 7;
+    }
     return draws == 3 ? 6 : 3;
 }
 
@@ -82,7 +88,8 @@ static LONG alloc(APTR c,const struct RTG3DResourceInfo* x,RTG3DHandle* h)
         ++images;
         CHECK(x->format==0x8058 && (x->levels==1 || x->levels==2));
     } else {
-        CHECK(x->kind == RTG3D_BUFFER && x->byteSize == batchVertices() * 36);
+        ULONG indexBytes = sphereTest && !sphereDraws ? 9 * sizeof(UWORD) : 0;
+        CHECK(x->kind == RTG3D_BUFFER && x->byteSize == batchVertices() * 36 + indexBytes);
     }
     return 0;
 }
@@ -101,6 +108,25 @@ static LONG upload(APTR c,const struct RTG3DTransfer* x)
         CHECK(x->level<r->levels && x->byteCount==(x->height-1)*x->rowBytes + x->width*4);
         memcpy(&r->color[x->level],x->data,4);
         ++imageUploads;
+    } else if (sphereTest) {
+        unsigned count = batchVertices();
+        const float* v = x->data;
+        if (!x->offset) {
+            CHECK(x->byteCount == count * 20);
+            CHECK(v[0] == -1.0f && v[1] == -1.0f && v[2] == 0.0f && v[3] == 1.0f);
+            ++r->positionUploads;
+        } else if (x->offset == count * 20) {
+            CHECK(x->byteCount == count * 16);
+            CHECK(v[0] == 1.0f && v[1] == 0.0f && v[2] == 0.0f);
+            if (!sphereDraws) {
+                CHECK(v[12] == 0.0f && v[13] == 1.0f && v[14] == 0.0f);
+            }
+            ++r->coordUploads;
+        } else {
+            const UWORD expected[] = {0, 1, 2, 3, 4, 5, 3, 5, 6};
+            CHECK(!sphereDraws && x->offset == count * 36);
+            CHECK(x->byteCount == sizeof(expected) && !memcmp(x->data, expected, sizeof(expected)));
+        }
     } else if(!x->offset) {
         CHECK(x->byteCount == batchVertices() * 20);
         ++r->positionUploads;
@@ -137,6 +163,14 @@ static LONG readDrawable(APTR c, const struct RTG3DTransfer* transfer)
 static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
 {
     CHECK(p->sourceCount==2 && p->glslVersion==300);
+    if (sphereTest) {
+        CHECK(strstr(p->sources[0].source, "normalMatrix * coordinates.xyz") != NULL);
+        CHECK(strstr(p->sources[0].source, "gl_Position = combined * position") != NULL);
+        CHECK(strstr(p->sources[1].source, "texture(firstImage") != NULL);
+        *h = 44;
+        ++programs;
+        return RTG3D_OK;
+    }
     CHECK(strstr(p->sources[0].source,"gl_Position = position")!=NULL);
     BOOL two=strstr(p->sources[1].source,"secondImage")!=NULL;
     CHECK(strstr(p->sources[1].source,"texture(firstImage")!=NULL);
@@ -150,9 +184,18 @@ static LONG program(APTR c,const struct RTG3DProgramInfo* p,RTG3DHandle* h)
     }
     ++programs; *h=two ? 42:43; return 0;
 }
-static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h==42 || h==43);++deleted; }
+static void deleteProgram(APTR c,RTG3DHandle h) { CHECK(h==42 || h==43 || h==44);++deleted; }
 static LONG reflect(APTR c,RTG3DHandle h,ULONG f,ULONG i,char* n,ULONG l,struct RTG3DReflection* r)
 {
+    if (h == 44 && f == RTG3D_UNIFORM && i < 4) {
+        const char* names[] = {"normalMatrix", "firstImage", "modelView", "combined"};
+        const ULONG types[] = {0x8b5b, 0x8b5e, 0x8b5c, 0x8b5c};
+        strcpy(n, names[i]);
+        r->type = types[i];
+        r->location = 20 + i;
+        r->elements = 1;
+        return RTG3D_OK;
+    }
     if (f != RTG3D_UNIFORM || i >= 2) {
         return RTG3D_INVALID;
     }
@@ -177,6 +220,28 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
         CHECK(k->mask==(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT) && k->colorWriteMask==15 && !k->target);
         CHECK(k->rect.width==width && k->rect.height==height && k->color[2]==1.f && k->depth==0.5f);
         ++clears;
+    } else if (sphereTest) {
+        const struct RTG3DDraw* d = &p->data.draw;
+        const struct RTG3DBindings* bind = d->bindings;
+        CHECK(d->program == 44 && d->count == (sphereDraws ? 3 : 9));
+        CHECK(!!d->indexBuffer == !sphereDraws);
+        CHECK(bind->textureCount == 1 && bind->uniformCount == 4);
+        if (bind->uniformCount == 4) {
+            const struct RTG3DUniform* u = bind->uniforms;
+            CHECK(u[0].location == 21 && u[1].location == 23 && u[2].location == 22 && u[3].location == 20);
+            CHECK(u[1].byteCount == 64 && u[2].byteCount == 64 && u[3].byteCount == 36);
+            const float* combined = u[1].values;
+            const float* modelView = u[2].values;
+            const float* normal = u[3].values;
+            CHECK(combined[0] == (sphereDraws ? 6.0f : 3.0f));
+            CHECK(modelView[0] == (sphereDraws ? 2.0f : 1.0f));
+            CHECK(normal[0] == (sphereDraws ? 0.5f : 1.0f));
+        }
+
+        struct Resource* verts = &resources[bind->attribs[0].buffer];
+        CHECK(verts->positionUploads == 1 && verts->coordUploads == 1);
+        verts->last = fence + 1;
+        ++sphereDraws;
     } else {
         const struct RTG3DDraw* d=&p->data.draw;
         unsigned pass=draws%3,units=pass==2?1:2;
@@ -329,6 +394,46 @@ static void frame(BOOL windowed)
     mglDeleteContext();
 }
 
+static void sphereFrame(void)
+{
+    GLuint texture;
+    ULONG white = 0xffffffff;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_TEXTURE_GEN_S);
+    glEnable(GL_TEXTURE_GEN_T);
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+    glDisable(GL_CULL_FACE);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glScalef(3, 1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    /* Merge different primitives, then split on a modelview change. */
+    glNormal3f(1, 0, 0);
+    triangle();
+    glBegin(GL_QUADS);
+    glNormal3f(0, 1, 0);
+    glVertex2f(-1, -1);
+    glVertex2f(1, -1);
+    glVertex2f(1, 1);
+    glVertex2f(-1, 1);
+    glEnd();
+    glScalef(2, 1, 1);
+    glNormal3f(1, 0, 0);
+    triangle();
+    glLoadIdentity();
+    mglSwitchDisplay();
+    CHECK(sphereDraws == 2 && glGetError() == GL_NO_ERROR);
+    glDeleteTextures(1, &texture);
+    mglDeleteContext();
+}
+
 static ULONG wantedMode;
 static unsigned listed;
 static BOOL foundMode, stopAtMode;
@@ -404,7 +509,6 @@ int main(int argc, char **argv)
     --p.boardNumber;
     CHECK(RTG3DRegisterProvider(&p)==0);
     if(w && mglCreateContextFromWindow(w)) frame(TRUE); else CHECK(0);
-    if(w) CloseWindow(w);
     CHECK(opened==2 && closed==2 && uploaded==6 && clears==2 && draws==6 &&
         programs==4 && deleted==4 && presents==2 && freed==12 && images==6 && imageUploads==10 && uniformsSeen==10 && depthDraws==6 && blendDraws==6);
     depthCap=FALSE;
@@ -427,6 +531,17 @@ int main(int argc, char **argv)
         CHECK(0);
     }
     biasCap = TRUE;
+    sphereTest = TRUE;
+    if (w && mglCreateContextFromWindow(w)) {
+        sphereFrame();
+    } else {
+        CHECK(0);
+    }
+    sphereTest = FALSE;
+    if (w) {
+        CloseWindow(w);
+    }
+
     fullscreenTest = TRUE;
     explicitMode = mode;
     GLint actualWidth = -1, actualHeight = -1;
