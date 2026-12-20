@@ -26,6 +26,9 @@ struct NvidiaContext {
     struct RTGBoundImage pending_images[2];
     UBYTE pending_units;
     UWORD pending_count;
+    UWORD pending_index_count;
+    /* A fan or strip adds at most one triangle per input vertex. */
+    UWORD pending_indices[3 * NVIDIA_TRIANGLE_BATCH_MAX];
 };
 
 struct ContextOptions {

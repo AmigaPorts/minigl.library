@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(minigl.library LANGUAGES C ASM VERSION 29.4)
+project(minigl.library LANGUAGES C ASM VERSION 29.5)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 include(CPM-init)
@@ -104,6 +104,7 @@ target_include_directories(minigl.library PRIVATE include/internal "${minigl_fro
 target_compile_definitions(minigl.library PRIVATE
     MGLV3D_NO_LOGGING
     MGLV3D_NO_FRAME_CENSUS
+    MINIGL_REVISION=${PROJECT_VERSION_MINOR}
     "VERSION_STRING=\"$VER: minigl.library ${PROJECT_VERSION}\""
 )
 target_compile_options(minigl.library PRIVATE -m68040 -m68881 -O2 -fno-builtin -fno-strict-aliasing -fomit-frame-pointer)

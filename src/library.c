@@ -98,7 +98,7 @@ static struct MiniGLBase* initLibrary(struct MiniGLBase* base asm("d0"), BPTR se
     base->library.lib_Node.ln_Name = (char*)libraryName;
     base->library.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
     base->library.lib_Version = 29;
-    base->library.lib_Revision = 3;
+    base->library.lib_Revision = MINIGL_REVISION;
     base->library.lib_IdString = (char*)libraryID + 6;
     base->segment = segment;
     return base;

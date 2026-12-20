@@ -203,6 +203,58 @@ static void transformVertex(const struct TriangleBatch* batch, struct G84ClipVer
     out->w = m[OF_41] * x + m[OF_42] * y + m[OF_43] * z + m[OF_44] * w;
 }
 
+/* Keep the diagonal and winding of the expanded geometry. Indices start at
+ * the first vertex of this primitive, which can be odd in a shared batch. */
+unsigned buildTriangleIndices(GLenum mode, unsigned first, unsigned count, UWORD* indices)
+{
+    UWORD* dst = indices;
+    if (mode == GL_QUADS || mode == GL_QUAD_STRIP) {
+        unsigned step = mode == GL_QUADS ? 4 : 2;
+        for (unsigned i = first; i + 3 < first + count; i += step) {
+            unsigned c = mode == GL_QUADS ? i + 2 : i + 3;
+            unsigned d = mode == GL_QUADS ? i + 3 : i + 2;
+            *dst++ = i;
+            *dst++ = i + 1;
+            *dst++ = c;
+            *dst++ = i;
+            *dst++ = c;
+            *dst++ = d;
+        }
+    } else {
+        for (unsigned i = first + 2; i < first + count; ++i) {
+            if (mode == GL_TRIANGLE_STRIP) {
+                unsigned odd = (i - first) & 1;
+                *dst++ = i - 2 + odd;
+                *dst++ = i - 1 - odd;
+            } else {
+                *dst++ = first;
+                *dst++ = i - 1;
+            }
+            *dst++ = i;
+        }
+    }
+
+    return dst - indices;
+}
+
+void transformVertices(GLcontext context, unsigned count, struct G84ClipVertex* out,
+    struct G84TextureCoordinates* coords)
+{
+    if (!context->CombinedValid) {
+        m_CombineMatrices(context);
+    }
+
+    struct TriangleBatch batch = {.context = context};
+    for (unsigned i = 0; i < count; ++i) {
+        const MGLVertex* source = &context->VertexBuffer[i];
+        transformVertex(&batch, &out[i], source);
+        out[i].rgba = packColor(&source->color);
+        if (coords) {
+            coords[i] = textureCoordinates(context, source);
+        }
+    }
+}
+
 static BOOL flushBatch(struct TriangleBatch* batch, unsigned needed)
 {
     if (batch->capacity - batch->count < needed) {

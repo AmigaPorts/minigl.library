@@ -119,12 +119,14 @@ BOOL submitPendingTriangles(struct NvidiaContext* nv)
     struct RTGDrawable* provider = drawableProvider(nv->drawable);
     if (provider) {
         BOOL submitted = drawRTGTriangles(provider, nv->pending_vertices, nv->pending_count,
-            sizeof(*nv->pending_vertices), offsetof(struct G84ClipVertex, rgba), &nv->pending_raster,
-            nv->pending_coordinates, nv->pending_images, nv->pending_units);
+            nv->pending_indices, nv->pending_index_count, sizeof(*nv->pending_vertices),
+            offsetof(struct G84ClipVertex, rgba), &nv->pending_raster, nv->pending_coordinates,
+            nv->pending_images, nv->pending_units);
         for (unsigned i = 0; i < nv->pending_units; ++i) {
             releaseRTGImage(provider, nv->pending_images[i].image);
         }
         nv->pending_count = 0;
+        nv->pending_index_count = 0;
         if (!submitted) {
             GLFlagError(&nv->gl, 1, GL_INVALID_OPERATION);
         }
@@ -192,19 +194,9 @@ struct ProviderDraw {
     struct RTG3DRasterState raster;
 };
 
-static BOOL providerBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD count)
+static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
 {
-    struct ProviderDraw* draw = opaque;
     struct NvidiaContext* nv = draw->nv;
-    for (unsigned i = 0; i < count && nv->texture_units; ++i) {
-        if (nv->source_unit[0] == 1) {
-            nv->coordinates[i].s0 = nv->coordinates[i].s1;
-            nv->coordinates[i].t0 = nv->coordinates[i].t1;
-        }
-        if (nv->replace_color) {
-            nv->batch[i].rgba |= nv->replace_color == 7 ? 0x00ffffffUL : 0xffffffffUL;
-        }
-    }
 
     /* Adjacent primitives can share a draw once the per-vertex transforms
      * and texture environment have been applied. Hold the sampled images
@@ -228,13 +220,54 @@ static BOOL providerBatch(APTR opaque, const struct G84ClipVertex* vertices, UWO
         }
     }
 
-    memcpy(nv->pending_vertices + nv->pending_count, vertices, count * sizeof(*vertices));
-    if (units) {
-        memcpy(nv->pending_coordinates + nv->pending_count, nv->coordinates, count * sizeof(*nv->coordinates));
+    return TRUE;
+}
+
+static BOOL finishProviderBatch(struct NvidiaContext* nv, unsigned count)
+{
+    if (nv->texture_units && (nv->source_unit[0] == 1 || nv->replace_color)) {
+        for (unsigned i = nv->pending_count; i < nv->pending_count + count; ++i) {
+            if (nv->source_unit[0] == 1) {
+                nv->pending_coordinates[i].s0 = nv->pending_coordinates[i].s1;
+                nv->pending_coordinates[i].t0 = nv->pending_coordinates[i].t1;
+            }
+            if (nv->replace_color) {
+                nv->pending_vertices[i].rgba |= nv->replace_color == 7 ? 0x00ffffffUL : 0xffffffffUL;
+            }
+        }
     }
+
     nv->pending_count += count;
 
     return (nv->gl.inputWindow && !nv->linear_locked) || submitPendingTriangles(nv);
+}
+
+static BOOL providerBatch(APTR opaque, const struct G84ClipVertex* vertices, UWORD count)
+{
+    struct ProviderDraw* draw = opaque;
+    struct NvidiaContext* nv = draw->nv;
+
+    if (!prepareProviderBatch(draw, count)) {
+        return FALSE;
+    }
+
+    memcpy(nv->pending_vertices + nv->pending_count, vertices, count * sizeof(*vertices));
+    if (nv->texture_units) {
+        memcpy(nv->pending_coordinates + nv->pending_count, nv->coordinates, count * sizeof(*nv->coordinates));
+    }
+    if (nv->pending_index_count) {
+        for (unsigned i = 0; i < count; ++i) {
+            nv->pending_indices[nv->pending_index_count++] = nv->pending_count + i;
+        }
+    }
+
+    return finishProviderBatch(nv, count);
+}
+
+static BOOL sharedCorners(GLenum mode)
+{
+    return mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN || mode == GL_POLYGON ||
+        mode == GL_QUADS || mode == GL_QUAD_STRIP;
 }
 
 static BOOL providerDraw(struct NvidiaContext* nv, GLenum mode, const int* indices, int count, BOOL clipped)
@@ -274,6 +307,38 @@ static BOOL providerDraw(struct NvidiaContext* nv, GLenum mode, const int* indic
     if (!bindContextTextures(nv) || !bindProviderTextures(nv, draw.bindings)) {
         return FALSE;
     }
+
+    /* Flat shading can assign a different provoking color to a shared corner.
+     * Keep those draws and CPU-cullable triangles on the expanded path. */
+    if (!indices && !clipped && !gl->CullFace_State && gl->ShadeModel == GL_SMOOTH &&
+        count >= 4 && count <= NVIDIA_TRIANGLE_BATCH_MAX && (GLuint)count <= gl->VertexBufferPointer &&
+        gl->VertexBuffer && sharedCorners(mode)) {
+        if (mode == GL_QUADS) {
+            count -= count % 4;
+        } else if (mode == GL_QUAD_STRIP) {
+            count -= count % 2;
+        }
+
+        if (!prepareProviderBatch(&draw, count)) {
+            return FALSE;
+        }
+
+        /* Promote any preceding independent triangles without a batch flush. */
+        unsigned first = nv->pending_count;
+        if (!nv->pending_index_count) {
+            for (unsigned i = 0; i < first; ++i) {
+                nv->pending_indices[i] = i;
+            }
+            nv->pending_index_count = first;
+        }
+
+        transformVertices(gl, count, nv->pending_vertices + first,
+            nv->texture_units ? nv->pending_coordinates + first : NULL);
+        nv->pending_index_count += buildTriangleIndices(mode, first, count,
+            nv->pending_indices + nv->pending_index_count);
+        return finishProviderBatch(nv, count);
+    }
+
     return submitGeometry(gl, mode, indices, count, clipped, nv->batch, NVIDIA_TRIANGLE_BATCH_MAX,
         providerBatch, &draw, nv->texture_units ? nv->coordinates : NULL);
 }

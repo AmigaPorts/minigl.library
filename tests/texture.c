@@ -4,7 +4,7 @@
 
 enum { WIDTH = 64, HEIGHT = 48 };
 
-static void drawStrip(GLfloat left, GLfloat right)
+static void drawTriangles(GLfloat left, GLfloat right)
 {
     glBegin(GL_TRIANGLES);
     glVertex2f(left, -1.0f);
@@ -13,6 +13,16 @@ static void drawStrip(GLfloat left, GLfloat right)
     glVertex2f(left, -1.0f);
     glVertex2f(right, 1.0f);
     glVertex2f(left, 1.0f);
+    glEnd();
+}
+
+static void drawStrip(GLfloat left, GLfloat right)
+{
+    glBegin(GL_TRIANGLE_STRIP);
+    glVertex2f(left, -1.0f);
+    glVertex2f(right, -1.0f);
+    glVertex2f(left, 1.0f);
+    glVertex2f(right, 1.0f);
     glEnd();
 }
 
@@ -35,11 +45,13 @@ static int checkTextureOrder(void)
     glEnable(GL_TEXTURE_2D);
     glColor4ub(255, 255, 255, 255);
 
-    drawStrip(-1.0f, -0.5f);
+    /* Exercise both orders of indexed and independent triangles within a
+     * single textured draw, then retire the texture before submission. */
+    drawTriangles(-1.0f, -0.5f);
     drawStrip(-0.5f, 0.0f);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, green);
     drawStrip(0.0f, 0.5f);
-    drawStrip(0.5f, 1.0f);
+    drawTriangles(0.5f, 1.0f);
     glDeleteTextures(1, &texture);
     glFinish();
 

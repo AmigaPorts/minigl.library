@@ -238,7 +238,8 @@ BOOL clearRTGDrawable(struct RTGDrawable* o, const struct RTG3DClear* clear)
 }
 
 BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
-    ULONG stride, ULONG colorOffset, const struct RTG3DRasterState* raster,
+    const UWORD* indices, UWORD indexCount, ULONG stride, ULONG colorOffset,
+    const struct RTG3DRasterState* raster,
     const void* coordinates, const struct RTGBoundImage* textures, unsigned units)
 {
     const struct RTG3DOperations* ops = o->binding.operations;
@@ -288,14 +289,16 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
     }
     ULONG size = stride * count;
     ULONG uvBytes = units ? 4 * sizeof(float) * count : 0;
-    if (size + uvBytes > slot->capacity) {
+    ULONG indexBytes = indexCount * sizeof(*indices);
+    ULONG total = size + uvBytes + indexBytes;
+    if (total > slot->capacity) {
         if (slot->buffer) {
             ops->destroyResource(ctx, slot->buffer);
             slot->buffer = 0;
             slot->capacity = 0;
         }
 
-        struct RTG3DResourceInfo info = {.size = sizeof(info), .kind = RTG3D_BUFFER, .byteSize = size + uvBytes};
+        struct RTG3DResourceInfo info = {.size = sizeof(info), .kind = RTG3D_BUFFER, .byteSize = total};
         if (ops->createResource(ctx, &info, &slot->buffer) != RTG3D_OK) {
             return FALSE;
         }
@@ -315,6 +318,15 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
             return FALSE;
         }
     }
+    if (indexCount) {
+        transfer.offset = size + uvBytes;
+        transfer.data = (APTR)indices;
+        transfer.byteCount = indexBytes;
+        if (ops->upload(ctx, &transfer) != RTG3D_OK) {
+            return FALSE;
+        }
+    }
+
     /* The fixed vertex shader's unused texture coordinates can be optimized
      * out. A real float4 is available at offset zero if the linker keeps it. */
     const struct RTG3DVertexAttrib attrs[] = {
@@ -335,7 +347,9 @@ BOOL drawRTGTriangles(struct RTGDrawable* o, const void* vertices, UWORD count,
         .textureCount = units, .textures = samples, .uniformCount = units, .uniforms = uniforms};
     struct RTG3DCommand cmd = {.size = sizeof(cmd), .kind = RTG3D_DRAW,
         .data.draw = {.program = program->handle, .bindings = &b, .raster = raster,
-            .primitive = 4, .count = count, .instanceCount = 1}};
+            .primitive = 4, .count = indexCount ? indexCount : count, .instanceCount = 1,
+            .indexBuffer = indexCount ? slot->buffer : 0, .indexOffset = indexCount ? size + uvBytes : 0,
+            .indexType = indexCount ? 0x1403 : 0}};
     if (!submit(o, &cmd)) {
         return FALSE;
     }

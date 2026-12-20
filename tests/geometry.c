@@ -83,6 +83,31 @@ int main(void)
         return 20;
     }
 
+    /* A strip starting at an odd base must restart its winding. Check both
+     * quad diagonals and truncation of incomplete primitives as well. */
+    static const struct {
+        GLenum mode;
+        UWORD expected[12];
+    } cases[] = {
+        { GL_TRIANGLE_STRIP, { 3, 4, 5, 5, 4, 6, 5, 6, 7, 7, 6, 8 } },
+        { GL_TRIANGLE_FAN, { 3, 4, 5, 3, 5, 6, 3, 6, 7, 3, 7, 8 } },
+        { GL_POLYGON, { 3, 4, 5, 3, 5, 6, 3, 6, 7, 3, 7, 8 } },
+        { GL_QUADS, { 3, 4, 5, 3, 5, 6, 7, 8, 9, 7, 9, 10 } },
+        { GL_QUAD_STRIP, { 3, 4, 6, 3, 6, 5, 5, 6, 8, 5, 8, 7 } }
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        UWORD elements[13] = {0};
+        unsigned n = cases[i].mode == GL_QUADS ? 9 : cases[i].mode == GL_QUAD_STRIP ? 7 : 6;
+        if (buildTriangleIndices(cases[i].mode, 3, n, elements) != 12 || elements[12]) {
+            return 20;
+        }
+        for (unsigned j = 0; j < 12; ++j) {
+            if (elements[j] != cases[i].expected[j]) {
+                return 20;
+            }
+        }
+    }
+
     result.batch_coords = NULL;
     context.ShadeModel = GL_FLAT;
     vertices[2].bx = 9.0f;
@@ -130,6 +155,17 @@ int main(void)
         }
     }
 
+    struct G84ClipVertex compact[4];
+    struct G84TextureCoordinates uv[4];
+    transformVertices(&context, 4, compact, uv);
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned n = order[i];
+        if (compact[n].x != result.vertices[i].x || compact[n].rgba != result.vertices[i].rgba ||
+            uv[n].s0 != result.coords[i].s0 || uv[n].t0 != result.coords[i].t0) {
+            return 20;
+        }
+    }
+
     GLMatrixMode(&context, GL_MODELVIEW);
     GLTranslatef(&context, 0.0f, 2.0f, 0.0f);
     context.TexGenModeS = GL_OBJECT_LINEAR;
@@ -141,6 +177,7 @@ int main(void)
         || result.count != 6 || result.coords[4].s0 != 0.25f || result.coords[4].t0 != 1.0f) {
         return 20;
     }
+    puts("Shared strip, fan, polygon and quad indices passed.");
     puts("Sphere mapping and object and eye linear coordinates passed.");
     puts("MiniGL matrices, homogeneous W, strip winding, indexed triangles and flat quad colors passed.");
     return 0;

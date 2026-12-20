@@ -26,6 +26,7 @@ BOOL waitRTGDrawable(struct RTGDrawable* owner);
 LONG readRTGDrawable(struct RTGDrawable* owner, UBYTE** pixels, ULONG* pitch);
 BOOL clearRTGDrawable(struct RTGDrawable* owner, const struct RTG3DClear* clear);
 BOOL drawRTGTriangles(struct RTGDrawable* owner, const void* vertices, UWORD count,
-    ULONG stride, ULONG colorOffset, const struct RTG3DRasterState* raster,
+    const UWORD* indices, UWORD indexCount, ULONG stride, ULONG colorOffset,
+    const struct RTG3DRasterState* raster,
     const void* coordinates, const struct RTGBoundImage* textures, unsigned units);
 BOOL presentRTGDrawable(struct RTGDrawable* owner);

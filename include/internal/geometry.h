@@ -9,5 +9,8 @@ typedef BOOL (*SubmitTriangles)(APTR data, const struct G84ClipVertex* vertices,
 
 void setClearRegion(struct G84DrawTarget* target, GLcontext context);
 void setDrawRegion(struct G84DrawTarget* target, GLcontext context);
+unsigned buildTriangleIndices(GLenum mode, unsigned first, unsigned count, UWORD* indices);
+void transformVertices(GLcontext context, unsigned count, struct G84ClipVertex* out,
+    struct G84TextureCoordinates* coords);
 BOOL submitGeometry(GLcontext context, GLenum mode, const int* indices, int count, BOOL clip_space,
     struct G84ClipVertex* batch, UWORD capacity, SubmitTriangles submit, APTR data, struct G84TextureCoordinates* coords);
