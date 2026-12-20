@@ -21,16 +21,16 @@ struct NvidiaContext {
     BOOL tile_valid, tile_dirty, linear_locked;
     struct G84ClipVertex batch[NVIDIA_TRIANGLE_BATCH_MAX];
     struct G84RenderState pending_state;
-    struct G84ClipVertex pending_vertices[NVIDIA_TRIANGLE_BATCH_MAX];
-    struct G84TextureCoordinates pending_coordinates[NVIDIA_TRIANGLE_BATCH_MAX];
+    struct G84ClipVertex* pending_vertices;
+    struct G84TextureCoordinates* pending_coordinates;
     struct RTGFixedState pending_state_rtg;
     struct RTGSphereTransform pending_sphere;
     struct RTGBoundImage pending_images[2];
     UBYTE pending_units;
     UWORD pending_count;
     UWORD pending_index_count;
-    /* A fan or strip adds at most one triangle per input vertex. */
-    UWORD pending_indices[3 * NVIDIA_TRIANGLE_BATCH_MAX];
+    UWORD* pending_indices;
+    UWORD pending_capacity;
 };
 
 struct ContextOptions {

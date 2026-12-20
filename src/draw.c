@@ -202,7 +202,7 @@ static BOOL prepareProviderBatch(struct ProviderDraw* draw, unsigned count)
      * and texture environment have been applied. Hold the sampled images
      * until submission, even if the application replaces a texture. */
     unsigned units = nv->texture_units;
-    if (nv->pending_count && (count > NVIDIA_TRIANGLE_BATCH_MAX - nv->pending_count ||
+    if (nv->pending_count && (count > nv->pending_capacity - nv->pending_count ||
         units != nv->pending_units ||
         memcmp(&nv->pending_state_rtg, &draw->state, sizeof(draw->state)) ||
         memcmp(nv->pending_images, draw->bindings, units * sizeof(*draw->bindings)))) {
@@ -403,7 +403,7 @@ static BOOL providerDraw(struct NvidiaContext* nv, struct RTGDrawable* provider,
     /* Flat shading can assign a different provoking color to a shared corner.
      * Keep those draws and CPU-cullable triangles on the expanded path. */
     BOOL compact = !indices && !clipped && !gl->CullFace_State && gl->ShadeModel == GL_SMOOTH &&
-        count >= 3 && count <= NVIDIA_TRIANGLE_BATCH_MAX && (GLuint)count <= gl->VertexBufferPointer &&
+        count >= 3 && count <= nv->pending_capacity && (GLuint)count <= gl->VertexBufferPointer &&
         gl->VertexBuffer;
     BOOL shared = compact && count >= 4 && sharedCorners(mode);
     BOOL sphere = (shared || (compact && mode == GL_TRIANGLES && count % 3 == 0)) &&

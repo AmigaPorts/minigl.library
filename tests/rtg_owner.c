@@ -55,6 +55,7 @@ static BOOL biasCap = TRUE;
 
 static BOOL sphereTest;
 static unsigned sphereDraws;
+enum { SPHERE_TRIANGLES = 512 };
 static BOOL fogTest;
 static unsigned fogDraws;
 static BOOL environmentTest;
@@ -64,7 +65,7 @@ static unsigned batchVertices(void)
 {
     /* Repeat the first triangle in the window. Bitmap draws are synchronous. */
     if (sphereTest) {
-        return sphereDraws ? 3 : 7;
+        return sphereDraws ? 3 * SPHERE_TRIANGLES : 7;
     }
     return draws == 3 ? 6 : 3;
 }
@@ -319,7 +320,7 @@ static LONG submit(APTR c,const struct RTG3DCommand* p,ULONG n,RTG3DFence* f)
     } else if (sphereTest) {
         const struct RTG3DDraw* d = &p->data.draw;
         const struct RTG3DBindings* bind = d->bindings;
-        CHECK(d->program == 44 && d->count == (sphereDraws ? 3 : 9));
+        CHECK(d->program == 44 && d->count == (sphereDraws ? 3 * SPHERE_TRIANGLES : 9));
         CHECK(!!d->indexBuffer == !sphereDraws);
         CHECK(bind->textureCount == 1 && bind->uniformCount == 4);
         if (bind->uniformCount == 4) {
@@ -614,9 +615,13 @@ static void sphereFrame(void)
     glVertex2f(1, 1);
     glVertex2f(-1, 1);
     glEnd();
+
     glScalef(2, 1, 1);
     glNormal3f(1, 0, 0);
-    triangle();
+    /* Compatible draws can exceed a single legacy vertex batch. */
+    for (unsigned i = 0; i < SPHERE_TRIANGLES; ++i) {
+        triangle();
+    }
     glLoadIdentity();
     mglSwitchDisplay();
     CHECK(sphereDraws == 2 && glGetError() == GL_NO_ERROR);

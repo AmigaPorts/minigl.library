@@ -24,6 +24,30 @@ static void* allocArray(unsigned count, unsigned size)
     return AllocVec(count * size, MEMF_ANY | MEMF_CLEAR);
 }
 
+static BOOL allocatePendingGeometry(struct NvidiaContext* nv)
+{
+    /* A strip or fan adds at most three indices per input vertex. Keep the
+     * complete upload within 128 KiB, including both texture coordinate sets. */
+    const unsigned row = sizeof(*nv->pending_vertices) + sizeof(*nv->pending_coordinates) +
+        3 * sizeof(*nv->pending_indices);
+    unsigned capacity = nv->gl.inputWindow && drawableProvider(nv->drawable) ?
+        (128 * 1024) / row : NVIDIA_TRIANGLE_BATCH_MAX;
+
+    nv->pending_vertices = allocArray(capacity, row);
+    if (!nv->pending_vertices && capacity > NVIDIA_TRIANGLE_BATCH_MAX) {
+        capacity = NVIDIA_TRIANGLE_BATCH_MAX;
+        nv->pending_vertices = allocArray(capacity, row);
+    }
+    if (!nv->pending_vertices) {
+        return FALSE;
+    }
+
+    nv->pending_capacity = capacity;
+    nv->pending_coordinates = (void*)(nv->pending_vertices + capacity);
+    nv->pending_indices = (void*)(nv->pending_coordinates + capacity);
+    return TRUE;
+}
+
 static struct NvidiaContext* createContext(struct WindowDrawable* draw, struct Window* window)
 {
     if (!draw) {
@@ -49,7 +73,7 @@ static struct NvidiaContext* createContext(struct WindowDrawable* draw, struct W
     gl->GeneratedTextures = allocArray(gl->textureObjectCount, sizeof(*gl->GeneratedTextures));
     gl->PaletteData = allocArray(256, 4);
     if (!gl->VertexBuffer || !gl->NormalBuffer || !gl->ElementIndex || !gl->ElementTexS || !gl->ElementTexT ||
-        !gl->textureObjects || !gl->GeneratedTextures || !gl->PaletteData) {
+        !gl->textureObjects || !gl->GeneratedTextures || !gl->PaletteData || !allocatePendingGeometry(nv)) {
         MGLDeleteContext(gl);
         return NULL;
     }
@@ -263,6 +287,7 @@ void MGLDeleteContext(GLcontext gl)
     freeContextTextures(gl);
     dl_FreeAll();
     MGLClearPointer(gl);
+    FreeVec(nv->pending_vertices);
     FreeVec(gl->PaletteData);
     FreeVec(gl->GeneratedTextures);
     FreeVec(gl->textureObjects);
